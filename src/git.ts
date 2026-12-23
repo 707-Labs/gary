@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, readdir, rm } from "node:fs/promises";
-import { dirname } from "node:path";
-import { hostGitEnv, registerWorkspace, secureWorkspace } from "./host-git.ts";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { copyCommit, handOver, hostGitEnv, takeBack } from "./host-git.ts";
 import { redactGitHubTokens } from "./redact.ts";
 import { createDeadline, throwIfExpired, type DeadlineOptions } from "./deadline.ts";
 
@@ -76,8 +77,8 @@ export interface GitRunOptions extends DeadlineOptions {
  * not in shell-interpolated strings, so we don't risk shell injection from
  * voice-generated input.
  *
- * Every command ignores hooks and the operator's Git config. In a ticket
- * workspace it also ignores the config found there; see host-git.ts.
+ * Every command ignores hooks and the operator's Git config, and none runs in
+ * a workspace a container has had; see host-git.ts.
  */
 export async function gitRun(
   args: readonly string[],
@@ -246,14 +247,17 @@ export async function ensureBareClone(args: EnsureBareCloneArgs): Promise<string
   }, args);
 }
 
-export interface CreateWorktreeArgs extends DeadlineOptions {
+interface WorkspaceArgs extends DeadlineOptions {
   bareDir: string;
   worktreePath: string;
   branch: string;
   baseBranch: string;
-  expectedBaseCommit?: string;
   authorName: string;
   authorEmail: string;
+}
+
+export interface CreateWorktreeArgs extends WorkspaceArgs {
+  expectedBaseCommit?: string;
 }
 
 /**
@@ -273,22 +277,47 @@ export async function createWorktree(args: CreateWorktreeArgs): Promise<void> {
     await gitMust(["config", "user.name", args.authorName], { ...args, cwd: args.bareDir });
     await gitMust(["config", "user.email", args.authorEmail], { ...args, cwd: args.bareDir });
   }, args);
-  const originUrl = (await gitMust(["config", "--get", "remote.origin.url"], { ...args, cwd: args.bareDir })).stdout.trim();
-  // The agent compares against main even when the workspace starts elsewhere.
-  const hasMain = (await gitRun(["show-ref", "--verify", "--quiet", "refs/heads/main"], { ...args, cwd: args.bareDir })).exitCode === 0;
-  const branches = [...new Set([args.baseBranch, ...(hasMain ? ["main"] : [])])];
+  await cloneInto(args, [], base?.commit ?? `refs/heads/${args.baseBranch}`);
+  handOver(args.worktreePath);
+}
+
+/**
+ * Check out `commit`, which the host captured or built, in a new standalone
+ * clone. Throws unless the files are exactly the commit's: two names that
+ * differ only in case, for example, cannot both exist on every disk.
+ */
+export async function checkOutCommit(args: WorkspaceArgs & { commit: string }): Promise<void> {
+  const ref = `refs/gary/candidate/${args.branch}`;
+  await withBareLock(args.bareDir, () => gitMust(["update-ref", ref, args.commit], { ...args, cwd: args.bareDir }), args);
+  await cloneInto(args, [`+${ref}:refs/heads/${args.branch}`], args.commit);
+  const status = await gitMust(["status", "--porcelain", "--untracked-files=all"], { ...args, cwd: args.worktreePath });
+  if (status.stdout !== "") throw new Error(`commit_not_reproduced_on_disk: ${status.stdout.trim().slice(0, 500)}`);
+  handOver(args.worktreePath);
+}
+
+/** Replace whatever is at `worktreePath` with a new clone of the host's, on `branch` at `start`. */
+async function cloneInto(args: WorkspaceArgs, refspecs: readonly string[], start: string): Promise<void> {
+  const inHost = { ...args, cwd: args.bareDir };
+  const originUrl = (await gitMust(["config", "--get", "remote.origin.url"], inHost)).stdout.trim();
+  // The agent and the reviewer compare against main even when the work is based elsewhere.
+  const hasMain = (await gitRun(["show-ref", "--verify", "--quiet", "refs/heads/main"], inHost)).exitCode === 0;
+  const branches = new Set([args.baseBranch, ...(hasMain ? ["main"] : [])]);
   throwIfExpired(args);
   await removeTree(args.worktreePath);
   await mkdir(dirname(args.worktreePath), { recursive: true });
   await gitMust(["init", "--quiet", "--template=", args.worktreePath], args);
-  registerWorkspace(args.worktreePath, { originUrl, authorName: args.authorName, authorEmail: args.authorEmail });
+  takeBack(args.worktreePath);
   const inWorkspace = { ...args, cwd: args.worktreePath };
-  await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, ...branches.map(name => `+refs/heads/${name}:refs/heads/${name}`)], inWorkspace);
-  await gitMust(["checkout", "--quiet", "-B", args.branch, base?.commit ?? `refs/heads/${args.baseBranch}`], inWorkspace);
+  // The container commits with this identity; it receives no host environment.
+  for (const [key, value] of [["remote.origin.url", originUrl], ["user.name", args.authorName], ["user.email", args.authorEmail], ["commit.gpgsign", "false"]] as const) {
+    await gitMust(["config", key, value], inWorkspace);
+  }
+  await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, ...refspecs, ...[...branches].map(name => `+refs/heads/${name}:refs/heads/${name}`)], inWorkspace);
+  await gitMust(["checkout", "--quiet", "-B", args.branch, start], inWorkspace);
 }
 
 /** Delete a workspace, including directories its container made unreadable. */
-async function removeTree(path: string): Promise<void> {
+export async function removeTree(path: string): Promise<void> {
   const remove = () => rm(path, { recursive: true, force: true });
   const unlock = async (directory: string): Promise<void> => {
     await chmod(directory, 0o700);
@@ -304,21 +333,18 @@ async function removeTree(path: string): Promise<void> {
 }
 
 /**
- * Between the two repositories on this machine. `--update-head-ok` because the
- * target may be checked out. By default a fetch also runs in nested
- * repositories, whose config the container controls and nothing here replaces.
- * Without `--strict` the serving side guesses at the path it is given: a file
- * at .git/.git, or a link at .git.git, would make it serve another repository.
+ * Between repositories on this machine that only the host has written to.
+ * `--update-head-ok` because the target may be checked out. Background
+ * maintenance would outlive the command and run in a workspace a container has.
  */
-const LOCAL_FETCH = ["--quiet", "--no-tags", "--no-write-fetch-head", "--update-head-ok", "--no-recurse-submodules",
-  "--upload-pack=git upload-pack --strict"] as const;
+const LOCAL_FETCH = ["--quiet", "--no-tags", "--no-write-fetch-head", "--update-head-ok", "--no-recurse-submodules", "--no-auto-maintenance"] as const;
 
 /**
- * Copy the workspace's HEAD into the host clone and return its commit id. This
- * is the only way commits leave a workspace: Git recomputes every object id and
- * rejects a history with missing objects. Whatever the workspace says or does
- * afterwards, the returned id keeps meaning the same change, so use it for
- * review and push alike.
+ * Copy the commit the workspace has checked out into the host clone and return
+ * its id. This is the only way commits leave a workspace: Git recomputes every
+ * object id and rejects a history with missing objects. Whatever the workspace
+ * says or does afterwards, the returned id keeps meaning the same change, so
+ * check, review and push that id.
  */
 export async function captureCommit(args: {
   bareDir: string;
@@ -326,13 +352,21 @@ export async function captureCommit(args: {
   branch: string;
 } & DeadlineOptions): Promise<string> {
   const ref = `refs/gary/captured/${args.branch}`;
-  return await withBareLock(args.bareDir, async () => {
-    const source = secureWorkspace(args.worktreePath);
-    // A fetch can skip the update and still succeed, so an old capture must not be there to find.
-    await gitMust(["update-ref", "-d", ref], { ...args, cwd: args.bareDir });
-    await gitMust(["fetch", ...LOCAL_FETCH, source, `+HEAD:${ref}`], { ...args, cwd: args.bareDir });
-    return (await gitMust(["rev-parse", "--verify", `${ref}^{commit}`], { ...args, cwd: args.bareDir })).stdout.trim();
-  }, args);
+  const copy = await mkdtemp(join(tmpdir(), "gary-capture-"));
+  try {
+    await gitMust(["init", "--quiet", "--bare", "--template=", copy], args);
+    const commit = await copyCommit(args.worktreePath, copy, args);
+    await gitMust(["update-ref", "refs/heads/captured", commit], { ...args, cwd: copy });
+    return await withBareLock(args.bareDir, async () => {
+      const inHost = { ...args, cwd: args.bareDir };
+      await gitMust(["fetch", ...LOCAL_FETCH, copy, `+refs/heads/captured:${ref}`], inHost);
+      const captured = (await gitMust(["rev-parse", "--verify", `${ref}^{commit}`], inHost)).stdout.trim();
+      if (captured !== commit) throw new Error("workspace_commit_not_captured");
+      return captured;
+    }, args);
+  } finally {
+    await rm(copy, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -362,7 +396,6 @@ async function commitTree(inHost: GitRunOptions, tree: string, parent: string, m
 
 export interface RebaseOntoBaseArgs extends DeadlineOptions {
   bareDir: string;
-  worktreePath: string;
   branch: string;
   /** Commit to rebase, without its ancestors. See squashReviewed. */
   commit: string;
@@ -377,10 +410,8 @@ export type RebaseOutcome =
   | { kind: "conflict"; preRebaseSha: string };
 
 /**
- * Refresh `baseBranch` from origin, then rebase `commit` onto it in the host
- * clone. A clean result is checked out in the workspace so the caller can
- * re-run its verification there; on failure publish `preRebaseSha` instead. A
- * conflict leaves the workspace as it was.
+ * Refresh `baseBranch` from origin, then rebase `commit` onto it. Works on
+ * commits in the host clone alone; no files are checked out.
  */
 export async function rebaseOntoFreshBase(
   args: RebaseOntoBaseArgs,
@@ -389,8 +420,7 @@ export async function rebaseOntoFreshBase(
   if (base) validatePinnedGitBase(base);
   const inHost = { ...args, cwd: args.bareDir };
   const baseRef = `refs/heads/${args.baseBranch}`;
-  const rebasedRef = `refs/gary/rebased/${args.branch}`;
-  const outcome = await withBareLock(args.bareDir, async (): Promise<RebaseOutcome> => {
+  return await withBareLock(args.bareDir, async (): Promise<RebaseOutcome> => {
     await gitMust(["fetch", "--no-write-fetch-head", args.freshTokenUrl, `+${baseRef}:${baseRef}`], inHost);
     // Fail before publishing if the selected branch moved.
     if (base) await verifyLocalBase(base, args.bareDir, args);
@@ -403,49 +433,59 @@ export async function rebaseOntoFreshBase(
     if (merged.exitCode !== 0) throw new Error(`git merge-tree failed (exit ${merged.exitCode}): ${merged.stderr.trim()}`);
     const message = (await gitMust(["log", "--max-count=1", "--format=%B", args.commit], inHost)).stdout.trim();
     const rebased = await commitTree(inHost, merged.stdout.trim(), baseRef, message);
-    await gitMust(["update-ref", rebasedRef, rebased], inHost);
     return { kind: "clean", preRebaseSha: args.commit, postRebaseSha: rebased };
   }, args);
-  if (outcome.kind === "clean") {
-    const inWorkspace = { ...args, cwd: args.worktreePath };
-    await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, `+${rebasedRef}:${rebasedRef}`, `+${baseRef}:${baseRef}`], inWorkspace);
-    await gitMust(["reset", "--quiet", "--hard", outcome.postRebaseSha], inWorkspace);
-  }
-  return outcome;
 }
 
-/** Publish exactly `sourceCommit`, a commit the host captured or built, as `branch`. */
+/** The commit `branch` points at on GitHub, or null if it does not exist there. Throws if GitHub does not answer. */
+export async function getRemoteBranch(args: {
+  bareDir: string;
+  freshTokenUrl: string;
+  branch: string;
+} & DeadlineOptions): Promise<string | null> {
+  const ref = `refs/heads/${args.branch}`;
+  const result = await gitMust(["ls-remote", args.freshTokenUrl, ref], { ...args, cwd: args.bareDir });
+  return result.stdout.split("\n").map(line => line.split("\t")).find(([, name]) => name === ref)?.[0] ?? null;
+}
+
+/** Someone else created, moved or deleted the branch while Gary was working on it. */
+export class BranchMovedError extends Error {
+  constructor(readonly branch: string, readonly expected: string | null, readonly actual: string | null) {
+    super(`branch_moved: ${branch} was ${expected ?? "absent"} when this run started and is now ${actual ?? "absent"}`);
+    this.name = "BranchMovedError";
+  }
+}
+
+/**
+ * Publish exactly `sourceCommit`, a commit the host captured or built, as
+ * `branch`. `expectedRemote` is what the branch was when the run started (null:
+ * it did not exist). GitHub refuses the push if that has changed since, so work
+ * someone else pushed meanwhile is never overwritten.
+ */
 export async function pushBranch(args: {
   bareDir: string;
   freshTokenUrl: string;
   branch: string;
   sourceCommit: string;
+  expectedRemote: string | null;
 } & DeadlineOptions): Promise<void> {
-  const { bareDir, branch, freshTokenUrl, sourceCommit } = args;
+  const { bareDir, branch, freshTokenUrl, sourceCommit, expectedRemote } = args;
   if (typeof sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(sourceCommit)) {
     throw new Error("invalid_push_source_commit");
   }
-  // `--force-with-lease` (no value) compares against the local remote-tracking
-  // ref, which a bare clone does not have, so that form refuses every push with
-  // "stale info" once the branch exists on the remote (e.g. on a retry, or when
-  // picking a ticket back up). Look up the current remote SHA and pass it as an
-  // explicit expected value so the lease has accurate input. An empty value
-  // tells git to expect the ref to be absent, which is correct for first-time
-  // pushes.
-  const lsr = await gitRun(
-    ["ls-remote", freshTokenUrl, `refs/heads/${branch}`],
-    { ...args, cwd: bareDir },
-  );
-  const expectedSha = lsr.stdout.trim().split(/\s+/)[0] ?? "";
-  await gitMust(
-    [
-      "push",
-      freshTokenUrl,
-      `${sourceCommit}:refs/heads/${branch}`,
-      `--force-with-lease=${branch}:${expectedSha}`,
-    ],
-    { ...args, cwd: bareDir },
-  );
+  if (expectedRemote !== null && !/^[a-f0-9]{40}$/.test(expectedRemote)) throw new Error("invalid_push_expected_commit");
+  try {
+    // An empty value tells Git the branch must not exist.
+    await gitMust(["push", freshTokenUrl, `${sourceCommit}:refs/heads/${branch}`, `--force-with-lease=${branch}:${expectedRemote ?? ""}`],
+      { ...args, cwd: bareDir });
+  } catch (err) {
+    throwIfExpired(args);
+    const actual = await getRemoteBranch(args).catch(() => { throw err; });
+    // The push arrived and only its answer was lost.
+    if (actual === sourceCommit) return;
+    if (actual !== expectedRemote) throw new BranchMovedError(branch, expectedRemote, actual);
+    throw err;
+  }
 }
 
 /** A branch name as a full ref, so a tag of the same name cannot stand in for it. */
@@ -453,7 +493,7 @@ function baseRevision(base: string): string {
   return /^[a-f0-9]{40}$/.test(base) ? base : `refs/heads/${base}`;
 }
 
-// The three below read the host clone. `commit` comes from captureCommit or a rebase.
+// The three below read the host clone. `commit` comes from captureCommit, a squash or a rebase.
 
 export async function hasCommitsAhead(
   bareDir: string,
@@ -510,12 +550,6 @@ export async function getCommitLog(
     { ...opts, cwd: bareDir },
   );
   return r.stdout;
-}
-
-/** What the workspace currently calls HEAD. For observation only; publish what captureCommit returns. */
-export async function getHeadSha(worktreePath: string, opts: DeadlineOptions = {}): Promise<string> {
-  const r = await gitMust(["rev-parse", "HEAD"], { ...opts, cwd: worktreePath });
-  return r.stdout.trim();
 }
 
 /** Convert a free-form string to a kebab-case slug, max 40 chars. */

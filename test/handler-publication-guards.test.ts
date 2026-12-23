@@ -164,8 +164,8 @@ describe("handler publication guards", () => {
     expect(f.steps).toEqual([`release ${path}`, `create ${path}`]);
   });
 
-  for (const kind of ["ci", "review"] as const) it(`pushes the exact commit captured after the ${kind} run`, async () => {
+  for (const kind of ["ci", "review"] as const) it(`pushes the exact commit captured after the ${kind} run, over the one it started from`, async () => {
     await f[kind]();
-    expect(f.push.mock.calls[0]?.[0]).toMatchObject({ bareDir: "/offline/repos/fixture.git", branch: "fixture", sourceCommit: "after" });
+    expect(f.push.mock.calls[0]?.[0]).toMatchObject({ bareDir: "/offline/repos/fixture.git", branch: "fixture", sourceCommit: "after", expectedRemote: "before" });
   });
 });

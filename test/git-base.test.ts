@@ -1,14 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assertRemoteBase, captureCommit, createWorktree, ensureBareClone, getDiff, gitMust, isSafeGitBranch, rebaseOntoFreshBase, type PinnedGitBase } from '../src/git.ts';
+import { assertRemoteBase, captureCommit, createWorktree, ensureBareClone, getDiff, isSafeGitBranch, rebaseOntoFreshBase, type PinnedGitBase } from '../src/git.ts';
 
 describe('pinned remote coding base with real local Git repositories', () => {
   let root: string, origin: string, reposDir: string, worktreePath: string;
   let mainCommit: string, base: PinnedGitBase;
   const branch = 'codex/baseline-test-repairs';
-  const command = async (cwd: string, ...args: string[]) => (await gitMust(args, { cwd })).stdout.trim();
+  /** Plain Git for the remote and for the agent. Gary's own wrapper refuses to run in a workspace. */
+  const command = async (cwd: string, ...args: string[]) => {
+    const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+    return r.stdout.trim();
+  };
   async function commit(cwd: string, file: string, content: string) {
     writeFileSync(join(cwd, file), content);
     await command(cwd, 'add', file); await command(cwd, 'commit', '-qm', file);
@@ -17,13 +23,13 @@ describe('pinned remote coding base with real local Git repositories', () => {
   const cloneArgs = () => ({ owner: 'fixture', repo: 'repo', reposDir, freshTokenUrl: origin });
   const worktreeArgs = (bareDir: string) => ({ bareDir, worktreePath, branch: 'ERT-3181-task',
     baseBranch: base.branch, expectedBaseCommit: base.commit, authorName: 'Fixture', authorEmail: 'fixture@example.invalid' });
-  const rebaseArgs = (bareDir: string, commit: string) => ({ bareDir, worktreePath, branch: 'ERT-3181-task', commit, freshTokenUrl: origin,
+  const rebaseArgs = (bareDir: string, commit: string) => ({ bareDir, branch: 'ERT-3181-task', commit, freshTokenUrl: origin,
     baseBranch: base.branch, expectedBaseCommit: base.commit });
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 'gary-pinned-base-'));
     origin = join(root, 'origin'); reposDir = join(root, 'repos'); worktreePath = join(root, 'worktree');
-    await gitMust(['init', '-q', '-b', 'main', origin]);
+    await command(root, 'init', '-q', '-b', 'main', origin);
     await command(origin, 'config', 'user.name', 'Fixture'); await command(origin, 'config', 'user.email', 'fixture@example.invalid');
     await command(origin, 'config', 'commit.gpgsign', 'false'); await command(origin, 'config', 'core.hooksPath', '/dev/null');
     mainCommit = await commit(origin, 'app.ts', 'base app\n');

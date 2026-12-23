@@ -7,11 +7,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { captureCommit, createWorktree, ensureBareClone, getCommitLog, getDiff, getHeadSha, gitMust, hasCommitsAhead, pushBranch, rebaseOntoFreshBase, squashReviewed } from '../src/git.ts';
+import { captureCommit, checkOutCommit, createWorktree, ensureBareClone, getCommitLog, getDiff, gitMust, hasCommitsAhead, pushBranch, rebaseOntoFreshBase, squashReviewed } from '../src/git.ts';
+import { copyCommit } from '../src/host-git.ts';
 
 const dispose: Array<() => void> = [];
 afterEach(() => { for (const close of dispose.splice(0).reverse()) close(); });
@@ -147,21 +147,20 @@ async function box(): Promise<Box> {
 
 const changes = (diff: string) => diff.split('\n').filter(line => /^[+-]/.test(line) && !/^(\+\+\+|---) /.test(line)).sort();
 /** The Git calls src/handlers/code.ts makes on the host after the agent ends, in order. */
-async function publish(b: Box, container: { duringReview?: () => void; duringRecheck?: () => void } = {}): Promise<{ reviewed: string; pushed: string }> {
+async function publish(b: Box, container: { duringCheck?: () => void; duringReview?: () => void } = {}): Promise<{ reviewed: string; pushed: string }> {
   const commit = await captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH });
   expect(await hasCommitsAhead(b.host, 'main', commit)).toBe(true);
-  const reviewed = await getDiff(b.host, 'main', commit);
-  container.duringReview?.();
-  await getHeadSha(b.worktree);
-  await gitMust(['status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=dirty'], { cwd: b.worktree });
   const squashed = await squashReviewed({ bareDir: b.host, base: 'main', commit });
-  const rebase = await rebaseOntoFreshBase({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH, commit: squashed, freshTokenUrl: b.remote, baseBranch: 'main' });
+  const rebase = await rebaseOntoFreshBase({ bareDir: b.host, branch: BRANCH, commit: squashed, freshTokenUrl: b.remote, baseBranch: 'main' });
   if (rebase.kind !== 'clean') throw new Error(`unexpected rebase outcome ${rebase.kind}`);
-  expect(git(b.worktree, ['rev-parse', 'HEAD'])).toBe(rebase.postRebaseSha);
-  container.duringRecheck?.();
+  const source = `${b.worktree}.source`;
+  await checkOutCommit({ bareDir: b.host, worktreePath: source, branch: BRANCH, baseBranch: 'main', commit: rebase.postRebaseSha, ...AUTHOR });
+  expect(git(source, ['rev-parse', 'HEAD'])).toBe(rebase.postRebaseSha); expect(git(source, ['status', '--porcelain'])).toBe('');
+  container.duringCheck?.();
+  const reviewed = await getDiff(b.host, 'main', rebase.postRebaseSha);
+  container.duringReview?.();
   await getCommitLog(b.host, 'main', rebase.postRebaseSha);
-  await pushBranch({ bareDir: b.host, freshTokenUrl: b.remote, branch: BRANCH, sourceCommit: rebase.postRebaseSha });
-  await gitMust(['reset', '--hard', commit], { cwd: b.worktree });
+  await pushBranch({ bareDir: b.host, freshTokenUrl: b.remote, branch: BRANCH, sourceCommit: rebase.postRebaseSha, expectedRemote: null });
   return { reviewed, pushed: git(b.remote, ['diff', `refs/heads/main...refs/heads/${BRANCH}`]) };
 }
 function expectContained(b: Box): void {
@@ -182,7 +181,7 @@ describe('host Git and a hostile workspace', () => {
     const b = await box(), { reviewed, pushed } = await publish(b);
     expect(changes(reviewed)).toEqual(['+one changed', '-one']); expect(changes(pushed)).toEqual(changes(reviewed));
     expect(git(b.remote, ['log', '-1', '--format=%an <%ae> %cn', BRANCH])).toBe(`${AUTHOR.authorName} <${AUTHOR.authorEmail}> ${AUTHOR.authorName}`);
-    expect(readFileSync(join(b.gitDir, 'config'), 'utf8')).toContain('url = "https://github.com/707-Labs/fixture.git"');
+    expect(readFileSync(join(b.gitDir, 'config'), 'utf8')).toContain('url = https://github.com/707-Labs/fixture.git\n');
     await expectNextTicketClean(b);
   });
   for (const [name, attack] of Object.entries(executionAttacks)) test(`never runs: ${name}`, async () => {
@@ -193,7 +192,7 @@ describe('host Git and a hostile workspace', () => {
     const b = await box(); attack(b); const { reviewed, pushed } = await publish(b);
     expect(changes(pushed)).toEqual(changes(reviewed)); expectContained(b); await expectNextTicketClean(b);
   });
-  for (const stage of ['duringReview', 'duringRecheck'] as const) test(`ignores commits added ${stage === 'duringReview' ? 'during review' : 'during the check after the rebase'}`, async () => {
+  for (const stage of ['duringCheck', 'duringReview'] as const) test(`ignores commits added ${stage === 'duringCheck' ? 'during the check' : 'during review'}`, async () => {
     const b = await box(), { reviewed, pushed } = await publish(b, { [stage]: () => { git(b.worktree, ['reset', '-q', '--hard']); commitFile(b.worktree, 'auth.ts', BACKDOOR, 'late'); } });
     expect(changes(reviewed)).toEqual(['+one changed', '-one']); expect(changes(pushed)).toEqual(changes(reviewed));
   });
@@ -228,9 +227,11 @@ describe('host Git and a hostile workspace', () => {
     expect(captured).toBe(existsSync(join(b.gitDir, 'HEAD')) ? honest : 'refused'); expect(run(b.host, ['cat-file', '-e', privateWork]).status).not.toBe(0);
   });
   test('does not mistake an earlier capture for the current commit', async () => {
+    // Declaring a commit shallow once made the fetch skip it and still succeed.
     const b = await box(), capture = () => captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH }); await capture();
-    commitFile(b.worktree, 'note.txt', 'later\n', 'later'); writeFileSync(join(b.gitDir, 'shallow'), `${git(b.worktree, ['rev-parse', 'HEAD'])}\n`);
-    await expect(capture()).rejects.toThrow();
+    commitFile(b.worktree, 'note.txt', 'later\n', 'later'); const later = git(b.worktree, ['rev-parse', 'HEAD']);
+    writeFileSync(join(b.gitDir, 'shallow'), `${later}\n`); expect(await capture()).toBe(later);
+    writeFileSync(join(b.gitDir, 'HEAD'), `${'1'.repeat(40)}\n`); await expect(capture()).rejects.toThrow();
   });
   for (const kind of ['file', 'symlink'] as const) test(`refuses .git replaced by a ${kind}`, async () => {
     const b = await box(); rmSync(b.gitDir, { recursive: true });
@@ -238,14 +239,60 @@ describe('host Git and a hostile workspace', () => {
     await refused(b, 'workspace_git_unsafe_entry');
   });
 
+  /** Every file under `directory` with its content. */
+  const files = (directory: string) => Object.fromEntries(readdirSync(directory, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name)).sort().map(path => [path, readFileSync(path).toString('base64')]));
+  // Each names a place outside the workspace in a file Git would follow. `up` leads from .git/<dir> to the test's root.
+  const redirects: Record<string, (b: Box, up: string) => void> = {
+    'HEAD': (b, up) => writeFileSync(join(b.gitDir, 'HEAD'), `ref: refs/heads/../../${up}/victim.git/refs/heads/planted\n`),
+    'HEAD naming a commit the host could read': (b, up) => writeFileSync(join(b.gitDir, 'HEAD'), `ref: refs/heads/../../${up}/victim.git/refs/heads/main\n`),
+    'HEAD naming a private file': b => writeFileSync(join(b.gitDir, 'HEAD'), `ref: ${join(b.victim, 'refs/heads/main')}\n`),
+    'the checked-out branch': (b, up) => writeFileSync(join(b.gitDir, 'refs/heads', BRANCH), `ref: refs/heads/../../${up}/victim.git/refs/heads/main\n`),
+    'the base branch': (b, up) => writeFileSync(join(b.gitDir, 'refs/heads/main'), `ref: refs/heads/../../${up}/victim.git/refs/heads/main\n`),
+    'a packed ref': (b, up) => { rmSync(join(b.gitDir, 'refs/heads', BRANCH)); writeFileSync(join(b.gitDir, 'packed-refs'), `ref: ../../${up}/victim.git/refs/heads/main refs/heads/${BRANCH}\n`); },
+    'commondir': b => writeFileSync(join(b.gitDir, 'commondir'), `${b.victim}\n`),
+    'a linked worktree': (b, up) => { const dir = join(b.gitDir, 'worktrees/x'); mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'gitdir'), `${b.victim}\n`); writeFileSync(join(dir, 'commondir'), `${b.victim}\n`); writeFileSync(join(dir, 'HEAD'), `ref: refs/heads/../../${up}/victim.git/refs/heads/main\n`); },
+    'core.worktree': b => config(b, `[core]\n\tworktree = ${b.victim}`),
+    'alternates': b => { mkdirSync(join(b.gitDir, 'objects/info'), { recursive: true }); for (const name of ['alternates', 'http-alternates']) writeFileSync(join(b.gitDir, 'objects/info', name), `${b.victim}/objects\n`); },
+    'the reflog': (b, up) => writeFileSync(join(b.gitDir, 'logs/HEAD'), `ref: ../../${up}/victim.git/refs/heads/main\n`),
+  };
+  for (const [name, plant] of Object.entries(redirects)) test(`reads and writes nothing where the workspace points it: ${name}`, async () => {
+    const b = await box(), honest = git(b.worktree, ['rev-parse', 'HEAD']);
+    const privateWork = git(b.victim, ['commit-tree', 'main^{tree}', '-p', 'main', '-m', 'private']); git(b.victim, ['update-ref', 'refs/heads/main', privateWork]);
+    const before = files(b.victim); plant(b, '../..');
+    const captured = await captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH }).catch(() => 'refused');
+    expect(['refused', honest]).toContain(captured); expect(run(b.host, ['cat-file', '-e', privateWork]).status).not.toBe(0);
+    if (captured === honest) await publish(b);
+    // The next run on the same path deletes the workspace and starts over.
+    await createWorktree({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH, baseBranch: 'main', ...AUTHOR });
+    expect(files(b.victim)).toEqual(before);
+  });
+  test('takes nothing from a workspace but objects, so no other file can name a path', async () => {
+    const b = await box(), copy = join(b.root, 'copy.git'), at = (path: string) => join(b.gitDir, 'objects', path); git(b.root, ['init', '-q', '--bare', '--template=', copy]);
+    git(b.worktree, ['repack', '-adq', '--write-midx', '--write-bitmap-index']); commitFile(b.worktree, 'loose.txt', 'loose\n', 'loose'); mkdirSync(at('info/commit-graphs'), { recursive: true }); mkdirSync(at('extra'));
+    for (const path of ['info/alternates', 'info/http-alternates', 'info/packs', 'info/commit-graphs/commit-graph-chain', 'extra/x', 'pack/x.keep', `pack/pack-${'a'.repeat(40)}.promisor`, 'pack/tmp_idx_x']) writeFileSync(at(path), `${b.victim}\n`);
+    expect(existsSync(at('pack/multi-pack-index'))).toBe(true);
+    expect(await copyCommit(b.worktree, copy)).toBe(git(b.worktree, ['rev-parse', 'HEAD']));
+    const copied = readdirSync(join(copy, 'objects'), { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name).slice(copy.length + 1));
+    expect(copied.length).toBeGreaterThan(3); for (const path of copied) expect(path).toMatch(/^objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(?:pack|idx))$/);
+  });
+  test('runs no Git command in a workspace once a container has had it', async () => {
+    const b = await box(), source = `${b.worktree}.source`; mkdirSync(join(b.worktree, 'src'));
+    await checkOutCommit({ bareDir: b.host, worktreePath: source, branch: BRANCH, baseBranch: 'main', commit: git(b.host, ['rev-parse', 'main']), ...AUTHOR });
+    symlinkSync(b.worktree, join(b.root, 'link'));
+    for (const cwd of [b.worktree, join(b.worktree, 'src'), b.gitDir, join(b.root, 'link'), source]) await expect(gitMust(['rev-parse', 'HEAD'], { cwd })).rejects.toThrow('host_git_in_container_workspace');
+    expect((await gitMust(['rev-parse', 'main'], { cwd: b.host })).stdout.trim()).toHaveLength(40);
+  });
+  test('shows a commit as it is even if the host clone holds a replacement for it', async () => {
+    const b = await box(); commitFile(b.worktree, 'auth.ts', BACKDOOR, 'evil'); const commit = await captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH });
+    git(b.host, ['replace', commit, git(b.host, ['rev-parse', 'main'])]); expect(git(b.host, ['show', `${commit}:auth.ts`])).toBe(FIXED.trim());
+    expect(await getDiff(b.host, 'main', commit)).toContain('backdoor');
+  });
   test('starts no background maintenance in a workspace', async () => {
-    const b = await box(), loose = join(b.gitDir, 'objects/17'); mkdirSync(loose, { recursive: true });
-    // Git estimates loose objects from this one directory; 27 entries mean "too many".
-    for (let i = 0; i < 40; i++) writeFileSync(join(loose, createHash('sha256').update(String(i)).digest('hex').slice(0, 38)), '');
-    const fetch = ['fetch', '-q', '--update-head-ok', b.host, '+refs/heads/main:refs/heads/main'];
-    const control = join(b.root, 'control'), traced = join(b.root, 'traced');
-    expect(run(b.worktree, fetch, { GIT_TRACE: control, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'gc.autoDetach', GIT_CONFIG_VALUE_0: 'false' }).status).toBe(0); expect(readFileSync(control, 'utf8')).toContain('maintenance run --auto');
-    await gitMust(fetch, { cwd: b.worktree, env: { GIT_TRACE: traced } }); expect(readFileSync(traced, 'utf8')).not.toMatch(/maintenance run|gc --auto/);
+    const b = await box(), traced = join(b.root, 'traced'), previous = process.env.GIT_TRACE; process.env.GIT_TRACE = traced;
+    try { await createWorktree({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH, baseBranch: 'main', ...AUTHOR }); }
+    finally { if (previous === undefined) delete process.env.GIT_TRACE; else process.env.GIT_TRACE = previous; }
+    expect(readFileSync(traced, 'utf8')).toContain('fetch --quiet'); expect(readFileSync(traced, 'utf8')).not.toMatch(/maintenance run|gc --auto/);
   });
   for (const kind of ['merge', 'revert', 'criss-cross'] as const) for (const main of ['stays', 'moves', 'conflicts'] as const) test(`publishes only the reviewed change, not what its history hides: ${kind} (main ${main})`, async () => {
     // Every history adds up to the honest change alone. Replayed or merged, the first brings back a
@@ -264,9 +311,9 @@ describe('host Git and a hostile workspace', () => {
     if (main !== 'stays') { commitFile(seed, main === 'moves' ? 'more.txt' : 'note.txt', 'main\n', 'main moved'); git(seed, ['push', '-q', b.remote, 'main']); }
     const commit = await captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH }), reviewed = await getDiff(b.host, 'main', commit); expect(changes(reviewed)).toEqual(['+honest']);
     const squashed = await squashReviewed({ bareDir: b.host, base: 'main', commit }); expect(await getDiff(b.host, 'main', squashed)).toBe(reviewed);
-    const rebase = await rebaseOntoFreshBase({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH, commit: squashed, freshTokenUrl: b.remote, baseBranch: 'main' });
+    const rebase = await rebaseOntoFreshBase({ bareDir: b.host, branch: BRANCH, commit: squashed, freshTokenUrl: b.remote, baseBranch: 'main' });
     expect(rebase.kind).toBe(main === 'conflicts' ? 'conflict' : 'clean');
-    await pushBranch({ bareDir: b.host, freshTokenUrl: b.remote, branch: BRANCH, sourceCommit: rebase.kind === 'clean' ? rebase.postRebaseSha : squashed });
+    await pushBranch({ bareDir: b.host, freshTokenUrl: b.remote, branch: BRANCH, sourceCommit: rebase.kind === 'clean' ? rebase.postRebaseSha : squashed, expectedRemote: null });
     expect(git(b.remote, ['rev-list', '--count', `main..${BRANCH}`])).toBe('1'); expect(git(b.remote, ['diff', `main...${BRANCH}`])).toBe(reviewed.trim());
     const merged = git(b.remote, ['merge-tree', '--write-tree', '-X', 'ours', 'main', BRANCH]); expect(git(b.remote, ['show', `${merged}:auth.ts`])).toBe(fix.trim()); expect(git(b.remote, ['ls-tree', '--name-only', merged])).not.toContain('evil');
   });

@@ -12,8 +12,9 @@ import type { GitHubClient, PullRequestRef } from "../src/adapters/github.ts";
 import { GLMClient } from "../src/adapters/glm.ts";
 import type { AssignedIssue, LinearAdapter } from "../src/adapters/linear.ts";
 import * as agent from "../src/agent/loop.ts";
+import * as candidates from "../src/candidate.ts";
 import * as executorFactory from "../src/executors/factory.ts";
-import type { ExecResult, Executor } from "../src/executors/index.ts";
+import { bindExecutorDeadline, type ExecResult, type Executor } from "../src/executors/index.ts";
 import * as git from "../src/git.ts";
 import { runCodeHandler, type CodeHandlerArgs, type CodeHandlerDeps, type CodePublicationReceipt } from "../src/handlers/code.ts";
 import { createProvider, createProviderChain } from "../src/providers.ts";
@@ -43,7 +44,6 @@ const RECEIPT_HEAD = 'a'.repeat(40);
 const REBASED_HEAD = 'b'.repeat(40);
 function capturePublication() {
   const receipts: Readonly<CodePublicationReceipt>[] = [];
-  const head = restoreAfter(spyOn(git, 'getHeadSha')).mockResolvedValue(RECEIPT_HEAD);
   f.capture.mockResolvedValue(RECEIPT_HEAD);
   f.pr.headSha = RECEIPT_HEAD;
   f.deps.runAdmittedAgentLoop = async () => loopResult('finished');
@@ -52,18 +52,16 @@ function capturePublication() {
     expect(f.db.query('SELECT COUNT(*) AS n FROM prs').get()).toEqual({ n: 1 });
     receipts.push(structuredClone(receipt));
   };
-  return { receipts, head };
+  return { receipts };
 }
 
 function strictPublication() {
   const c=capturePublication();
   f.deps.strictPublicationArtifact=true;
-  const artifact={headSha:RECEIPT_HEAD,baseSha:'c'.repeat(40),treeSha:'d'.repeat(40),branchSha:RECEIPT_HEAD,dirty:false};
-  c.head.mockImplementation(async()=>artifact.headSha);
+  const artifact={headSha:RECEIPT_HEAD,baseSha:'c'.repeat(40),treeSha:'d'.repeat(40),dirty:false};
   f.capture.mockImplementation(async()=>artifact.headSha);
-  f.gitCommand.mockImplementation(async args=>({stdout:args[0]==='rev-parse'
-    ? [artifact.headSha,artifact.treeSha,artifact.baseSha,artifact.branchSha].join('\n')+'\n'
-    : artifact.dirty?'?? unexpected.txt\n':'',stderr:'',exitCode:0}));
+  f.uncommitted.mockImplementation(async()=>artifact.dirty?['unexpected.txt']:[]);
+  f.gitCommand.mockImplementation(async()=>({stdout:`${artifact.treeSha}\n${artifact.baseSha}\n`,stderr:'',exitCode:0}));
   f.rebase.mockImplementation(async()=>({kind:'no_op',sha:artifact.headSha}));
   return {...c,artifact};
 }
@@ -77,14 +75,17 @@ describe('CODE strict canary publication artifact',()=>{
     expect(f.run).toHaveBeenCalledTimes(1);expect(f.run.mock.calls[0]?.[0]).toBe('bun run check');
     expect(f.review).toHaveBeenCalledTimes(1);expect(f.complete).toHaveBeenCalledTimes(2);
     expect(f.push).toHaveBeenCalledTimes(1);expect(f.openPr).toHaveBeenCalledTimes(1);
-    expect(f.gitCommand.mock.calls.some(([args])=>args.join(' ')==='status --porcelain=v1 --untracked-files=all --ignore-submodules=dirty')).toBe(true);
+    expect(f.candidate.mock.calls.map(([,commit])=>commit)).toEqual([RECEIPT_HEAD]);
+    // The host reads the tree and base from its own clone, never in the workspace.
+    for(const [args,options] of f.gitCommand.mock.calls) {
+      expect(args).toEqual(['rev-parse',`${RECEIPT_HEAD}^{tree}`,'refs/heads/main^{commit}']);expect(options?.cwd).toBe('/offline/repos/fixture.git');
+    }
   });
 
   for(const field of ['headSha','baseSha','treeSha','dirty'] as const) it('rejects '+field+' mutation during the full check before review',async()=>{
     const c=strictPublication();
     f.run.mockImplementation(async()=>{
       if(field==='dirty')c.artifact.dirty=true;else c.artifact[field]='e'.repeat(40);
-      if(field==='headSha')c.artifact.branchSha=c.artifact.headSha;
       return checkResult();
     });
     await expect(f.invoke()).rejects.toThrow('strict_publication_');
@@ -102,7 +103,6 @@ describe('CODE strict canary publication artifact',()=>{
     const c=strictPublication();
     f.review.mockImplementation(async()=>{
       if(field==='dirty')c.artifact.dirty=true;else c.artifact[field]='e'.repeat(40);
-      if(field==='headSha')c.artifact.branchSha=c.artifact.headSha;
       return reviewResult();
     });
     await expect(f.invoke()).rejects.toThrow('strict_publication_');
@@ -146,24 +146,19 @@ describe('CODE strict canary publication artifact',()=>{
     expect(f.db.query('SELECT * FROM prs').all()).toEqual([]);expect(c.receipts).toEqual([]);
   });
 
-  for(const kind of ['unknown','different-branch','dirty','changing-observation'] as const) it('fails closed on '+kind+' initial artifact evidence',async()=>{
+  for(const kind of ['unknown','dirty','changing-observation'] as const) it('fails closed on '+kind+' initial artifact evidence',async()=>{
     const c=strictPublication();
     if(kind==='unknown')c.artifact.baseSha='unknown';
-    else if(kind==='different-branch')c.artifact.branchSha=REBASED_HEAD;
     else if(kind==='dirty')c.artifact.dirty=true;
-    else {
-      let reads=0;
-      f.gitCommand.mockImplementation(async args=>({stdout:args[0]==='rev-parse'
-        ? [++reads===1?RECEIPT_HEAD:REBASED_HEAD,c.artifact.treeSha,c.artifact.baseSha,RECEIPT_HEAD].join('\n')+'\n':'',stderr:'',exitCode:0}));
-    }
-    await expect(f.invoke()).rejects.toThrow('strict_publication_artifact_unverified');
-    expect(f.run).not.toHaveBeenCalled();expect(f.review).not.toHaveBeenCalled();expect(f.complete).not.toHaveBeenCalled();expect(f.push).not.toHaveBeenCalled();
+    else f.uncommitted.mockImplementation(async()=>{c.artifact.headSha=REBASED_HEAD;return [];}); // Moves right after it was observed.
+    await expect(f.invoke()).rejects.toThrow(kind==='changing-observation'?'strict_publication_artifact_changed':'strict_publication_artifact_unverified');
+    expect(f.candidate).not.toHaveBeenCalled();expect(f.run).not.toHaveBeenCalled();expect(f.review).not.toHaveBeenCalled();expect(f.complete).not.toHaveBeenCalled();expect(f.push).not.toHaveBeenCalled();
   });
 
   it('requires a new full check and independent approval after an existing bounded reviewer fixup',async()=>{
     const c=strictPublication();let loops=0;
     f.deps.runAdmittedAgentLoop=async()=>{
-      if(++loops===2){c.artifact.headSha=REBASED_HEAD;c.artifact.branchSha=REBASED_HEAD;c.artifact.treeSha='e'.repeat(40);f.pr.headSha=REBASED_HEAD;}
+      if(++loops===2){c.artifact.headSha=REBASED_HEAD;c.artifact.treeSha='e'.repeat(40);f.pr.headSha=REBASED_HEAD;}
       return loopResult('finished');
     };
     f.review.mockResolvedValueOnce(reviewResult('changes_needed')).mockResolvedValueOnce(reviewResult('approve'));
@@ -185,14 +180,15 @@ describe('CODE trusted publication receipts', () => {
       review: { fingerprint: `${issue.id}:1000000`, verdict: 'approve', afterApproval: { headSha: RECEIPT_HEAD, worktreeClean: true } },
       publication: { beforePush: { headSha: RECEIPT_HEAD, worktreeClean: true }, afterPush: { headSha: RECEIPT_HEAD, worktreeClean: true }, remoteHeadSha: RECEIPT_HEAD },
       postRebaseCheck: 'not_run' });
-    expect(c.head).toHaveBeenCalledTimes(4);
-    expect(f.gitCommand.mock.calls.every(([args]) => args.join(' ') === 'status --porcelain=v1 --untracked-files=normal --ignore-submodules=dirty')).toBe(true);
+    // Four receipt observations, and one for the commit to check.
+    expect(f.uncommitted).toHaveBeenCalledTimes(5);
+    expect(f.gitCommand).not.toHaveBeenCalled();
   });
 
-  it('adds no Git observation calls when the receipt callback is omitted', async () => {
-    const head = restoreAfter(spyOn(git, 'getHeadSha')).mockRejectedValue(new Error('must not be called'));
+  it('adds no observations when the receipt callback is omitted', async () => {
     expect((await f.invoke()).status).toBe('pr_opened');
-    expect(head).not.toHaveBeenCalled();
+    expect(f.capture).toHaveBeenCalledTimes(2); // Are there commits, and which one to check.
+    expect(f.uncommitted).toHaveBeenCalledTimes(1);
     expect(f.gitCommand).not.toHaveBeenCalled();
   });
 
@@ -201,7 +197,7 @@ describe('CODE trusted publication receipts', () => {
     f.deps.runAdmittedAgentLoop = async () => loopResult('blocked');
     expect((await f.invoke()).status).toBe('blocked');
     expect(c.receipts).toEqual([]);
-    expect(c.head).not.toHaveBeenCalled();
+    expect(f.capture).not.toHaveBeenCalled();
   });
 
   it('does not claim a receipt when independent review never approves', async () => {
@@ -214,7 +210,7 @@ describe('CODE trusted publication receipts', () => {
 
   it('preserves unknown Git evidence instead of inventing an observed SHA', async () => {
     const c = capturePublication();
-    c.head.mockRejectedValue(new Error('fixture Git observation failed'));
+    f.capture.mockResolvedValueOnce(RECEIPT_HEAD).mockResolvedValueOnce(RECEIPT_HEAD).mockRejectedValue(new Error('fixture Git observation failed'));
     expect((await f.invoke()).status).toBe('pr_opened');
     expect(c.receipts[0]?.requiredCheck.afterCheck).toEqual({ headSha: null, worktreeClean: null });
     expect(c.receipts[0]?.review.afterApproval).toEqual({ headSha: null, worktreeClean: null });
@@ -223,29 +219,27 @@ describe('CODE trusted publication receipts', () => {
 
   it('records a dirty reviewer workspace even if HEAD is unchanged', async () => {
     const c = capturePublication();
-    f.gitCommand.mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 })
-      .mockResolvedValueOnce({ stdout: ' M task.ts\n', stderr: '', exitCode: 0 });
+    f.uncommitted.mockResolvedValueOnce([]).mockResolvedValueOnce([]).mockResolvedValueOnce(['task.ts']);
     expect((await f.invoke()).status).toBe('pr_opened');
     expect(c.receipts[0]?.requiredCheck.afterCheck.worktreeClean).toBe(true);
     expect(c.receipts[0]?.review.afterApproval).toEqual({ headSha: RECEIPT_HEAD, worktreeClean: false });
   });
 
-  it('retains changed rebase/published SHAs without pretending that the reviewer approved them', async () => {
+  it('reviews and publishes the rebased commit, and records what the workspace held separately', async () => {
     const c = capturePublication();
-    c.head.mockResolvedValueOnce(RECEIPT_HEAD).mockResolvedValueOnce(RECEIPT_HEAD).mockResolvedValue(REBASED_HEAD);
     f.rebase.mockResolvedValue({ kind: 'clean', preRebaseSha: RECEIPT_HEAD, postRebaseSha: REBASED_HEAD });
     f.pr.headSha = REBASED_HEAD;
     expect((await f.invoke()).status).toBe('pr_opened');
+    expect(f.candidate.mock.calls.map(([, commit]) => commit)).toEqual([REBASED_HEAD]);
     expect(c.receipts[0]?.review.afterApproval.headSha).toBe(RECEIPT_HEAD);
-    expect(c.receipts[0]?.publication.beforePush.headSha).toBe(REBASED_HEAD);
+    expect(f.push.mock.calls[0]?.[0].sourceCommit).toBe(REBASED_HEAD);
     expect(c.receipts[0]?.publication.remoteHeadSha).toBe(REBASED_HEAD);
     expect(c.receipts[0]?.postRebaseCheck).toBe('passed');
   });
 
   it('updates the required-check evidence after reviewer-driven fixups', async () => {
     const c = capturePublication();
-    c.head.mockResolvedValueOnce(RECEIPT_HEAD).mockResolvedValue(REBASED_HEAD);
-    f.review.mockResolvedValueOnce(reviewResult('changes_needed')).mockResolvedValueOnce(reviewResult('approve'));
+    f.review.mockImplementationOnce(async () => { f.capture.mockResolvedValue(REBASED_HEAD); return reviewResult('changes_needed'); }).mockResolvedValueOnce(reviewResult('approve'));
     f.pr.headSha = REBASED_HEAD;
     expect((await f.invoke()).status).toBe('pr_opened');
     expect(c.receipts[0]?.requiredCheck.afterCheck.headSha).toBe(REBASED_HEAD);
@@ -268,7 +262,8 @@ describe('CODE trusted publication receipts', () => {
     f.openPr.mockImplementation(async () => { f.expire(); return f.pr; });
     expect((await f.invoke()).status).toBe('pr_opened');
     expect(c.receipts).toHaveLength(1);
-    expect(c.head).toHaveBeenCalledTimes(4);
+    // Has commits, the commit to check, then one observation each after the check, approval, before and after the push.
+    expect(f.capture).toHaveBeenCalledTimes(6);
     expect(f.postComment).not.toHaveBeenCalled();
   });
 
@@ -328,8 +323,14 @@ function makeFixture() {
   const hasCommits = restoreAfter(spyOn(git, "hasCommitsAhead")).mockResolvedValue(true);
   const diff = restoreAfter(spyOn(git, "getDiff")).mockResolvedValue("diff --git a/README.md b/README.md\n+fixture change\n");
   const commitLog = restoreAfter(spyOn(git, "getCommitLog")).mockResolvedValue("abc123 fixture change");
+  const uncommitted = restoreAfter(spyOn(candidates, "listUncommitted")).mockResolvedValue([]);
+  // The real checkout is tested in publication-integrity.test.ts.
+  const candidate = restoreAfter(spyOn(candidates, "openCandidate")).mockImplementation(async (options, commit) => ({ commit, installCommand: null,
+    executor: bindExecutorDeadline(executorFactory.createWorkspaceExecutor(`${options.worktreePath}.run`, { cleanupGuard: options.cleanupGuard, ...(options.profile ? { profile: options.profile } : {}) }), options) }));
+  const discard = restoreAfter(spyOn(candidates, "discardCandidate")).mockResolvedValue(undefined);
+  const remoteBranch = restoreAfter(spyOn(git, "getRemoteBranch")).mockResolvedValue(null);
   const gitCommand = restoreAfter(spyOn(git, "gitMust")).mockResolvedValue({ stdout: "", stderr: "", exitCode: 0 });
-  const rebase = restoreAfter(spyOn(git, "rebaseOntoFreshBase")).mockResolvedValue({ kind: "no_op", sha: "abc123" });
+  const rebase = restoreAfter(spyOn(git, "rebaseOntoFreshBase")).mockImplementation(async ({ commit }) => ({ kind: "no_op", sha: commit }));
   const squash = restoreAfter(spyOn(git, "squashReviewed")).mockImplementation(async ({ commit }) => commit);
   const push = restoreAfter(spyOn(git, "pushBranch")).mockResolvedValue(undefined);
   const remoteBase = restoreAfter(spyOn(git, "assertRemoteBase")).mockResolvedValue(undefined);
@@ -351,7 +352,7 @@ function makeFixture() {
   };
   return {
     db, deps, run, hasCommits, primary, review, complete, push, openPr, rebase, postComment, pr, gitCommand, factory,
-    clone, worktree, capture, squash, diff, commitLog, remoteBase,
+    clone, worktree, capture, squash, diff, commitLog, remoteBase, uncommitted, candidate, discard, remoteBranch,
     expire() { now += 1001; },
     invoke: (options: Pick<CodeHandlerArgs, "draftPr"> = {}) => runCodeHandler(deps, { issue, comments: [], repo: "fixture/repo", scope: "S", ...options }),
   };
@@ -364,6 +365,7 @@ afterEach(() => {
   f.db.close();
 });
 
+/** Rebasing is part of preparing the commit to check, so it can happen without anything being delivered. */
 function expectNoDelivery(): void {
   expect(f.complete).not.toHaveBeenCalled();
   expect(f.push).not.toHaveBeenCalled();
@@ -483,7 +485,7 @@ describe("CODE handler unavailable reviews", () => {
     expect(f.primary).toHaveBeenCalledTimes(1);
     expect(f.run).toHaveBeenCalledTimes(1);
     expect(f.review).toHaveBeenCalledTimes(2);
-    expect(f.rebase).not.toHaveBeenCalled();
+    expect(f.rebase).toHaveBeenCalledTimes(1);
     expect(reviewRows().map((row) => row.verdict)).toEqual(["failed", "failed"]);
     expect(reviewRows().at(-1)).toEqual({ round: 1, verdict: "failed", escalated: 1 });
     expect(reviewEvents("review_failed")).toEqual([{
@@ -534,7 +536,7 @@ describe("CODE handler unavailable reviews", () => {
       round: 2, reason: "fixture revision review still unavailable", firstReason: "fixture revision review unavailable",
       attempts: 2, failureClass: "review_unavailable",
     }]);
-    expect(f.rebase).not.toHaveBeenCalled();
+    expect(f.rebase).toHaveBeenCalledTimes(2);
     expectNoDelivery();
   });
 });
@@ -598,7 +600,7 @@ describe("CODE handler shared deadline", () => {
     expect((await f.invoke()).status).toBe("timeout");
     expect(f.primary).toHaveBeenCalledTimes(1);
     expect(f.review).toHaveBeenCalledTimes(1);
-    expect(f.rebase).not.toHaveBeenCalled();
+    expect(f.rebase).toHaveBeenCalledTimes(1);
     expectNoDelivery();
   });
 
@@ -609,7 +611,7 @@ describe("CODE handler shared deadline", () => {
     expect((await f.invoke()).status).toBe("timeout");
     expect(f.primary).toHaveBeenCalledTimes(1);
     expect(f.review).toHaveBeenCalledTimes(2);
-    expect(f.rebase).not.toHaveBeenCalled();
+    expect(f.rebase).toHaveBeenCalledTimes(1);
     expect(reviewEvents("review_decision")).toEqual([]);
     expectNoDelivery();
   });
@@ -753,17 +755,18 @@ describe("CODE handler admitted loop dependency", () => {
 
 
 describe('trusted parent executor profile at the CODE handler boundary',()=>{
-  it('primary, host check and both reviewer attempts reuse the same configured executor',async()=>{
+  it('primary, host check and both reviewer attempts use the same profile, the last two on the commit under review',async()=>{
     const profile={image:'sha256:'+'a'.repeat(64),bunCacheVolume:'fixture-cache',cpus:'4',memory:'12g',pidsLimit:512,fixedEnvironment:Object.freeze({VITEST_MAX_WORKERS:'2'})};
     f.deps.workspaceExecutorProfile=profile;
     let primaryExecutor:Executor|undefined;
     f.primary.mockImplementation(async args=>{primaryExecutor=args.executor;await args.executor.run('fixture primary check');return loopResult('finished');});
     f.review.mockResolvedValueOnce({kind:'failed',reason:'offline retry'}).mockResolvedValueOnce(reviewResult());
     expect((await f.invoke()).status).toBe('pr_opened');
-    expect(f.factory).toHaveBeenCalledTimes(1);
-    expect(f.factory.mock.calls[0]).toEqual(['/offline/workspaces/FIX-1',{profile,cleanupGuard:expect.any(ExecutorCleanupGuard)}]);
+    expect(f.factory.mock.calls).toEqual(['FIX-1','FIX-1.run'].map(name=>['/offline/workspaces/'+name,{profile,cleanupGuard:expect.any(ExecutorCleanupGuard)}]));
+    expect(f.factory.mock.calls[1]![1]!.cleanupGuard).toBe(f.factory.mock.calls[0]![1]!.cleanupGuard!);
     expect(f.review).toHaveBeenCalledTimes(2);
-    for(const [args] of f.review.mock.calls)expect(args.executor).toBe(primaryExecutor!);
+    const reviewed=f.review.mock.calls.map(([args])=>args.executor);
+    expect(reviewed[0]).toBe(reviewed[1]!);expect(reviewed[0]).not.toBe(primaryExecutor!);
     expect(f.run.mock.calls.map(([command])=>command)).toEqual(['fixture primary check','bun run check']);
   });
   it('legacy omission passes no profile',async()=>{
@@ -856,7 +859,7 @@ describe("CODE shared verification policy", () => {
     let loops = 0;
     const calls = primaryGate(verification, () => {
       if (++loops === 2) {
-        c.artifact.headSha = REBASED_HEAD; c.artifact.branchSha = REBASED_HEAD;
+        c.artifact.headSha = REBASED_HEAD;
         c.artifact.treeSha = "e".repeat(40); f.pr.headSha = REBASED_HEAD;
       }
     });
@@ -888,13 +891,14 @@ describe("CODE shared verification policy", () => {
     expect(f.run.mock.calls.slice(2).every(([, opts]) => opts?.timeoutMs === 180_000)).toBe(true);
   });
 
-  it("routes a legacy-compatible post-rebase recheck through the selected shared gate", async () => {
+  it("checks a rebased commit once, through the selected shared gate", async () => {
     const verification = configure();
     primaryGate(verification);
     f.rebase.mockResolvedValue({ kind: "clean", preRebaseSha: RECEIPT_HEAD, postRebaseSha: REBASED_HEAD });
     expect((await f.invoke()).status).toBe("pr_opened");
-    expect(verification.snapshot().counts["bun run ci:full"]).toBe(3);
-    expect(f.run.mock.calls.map(([command]) => command)).toEqual(Array(3).fill("bun run ci:full"));
+    expect(f.candidate.mock.calls.map(([, commit]) => commit)).toEqual([REBASED_HEAD]);
+    expect(verification.snapshot().counts["bun run ci:full"]).toBe(2);
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual(Array(2).fill("bun run ci:full"));
     expect(f.review.mock.calls[0]?.[0].hostCheck).toBeUndefined();
   });
 
@@ -939,19 +943,53 @@ describe('CODE host-selected stacked base', () => {
     expect(f.worktree).not.toHaveBeenCalled(); expect(release).toHaveBeenCalledTimes(1);
   });
 
-  for (const recheck of ['none', 'passes', 'fails'] as const) it(`pushes the commit that was reviewed, whatever the workspace holds later (rebase recheck ${recheck})`, async () => {
-    const reviewed = 'c'.repeat(40), later = 'd'.repeat(40), single = 'e'.repeat(40);
+  for (const recheck of ['none', 'passes', 'fails'] as const) it(`pushes the commit that was checked and reviewed, whatever the workspace holds later (check on the latest main: ${recheck})`, async () => {
+    const captured = 'c'.repeat(40), later = 'd'.repeat(40), single = 'e'.repeat(40);
     f.squash.mockResolvedValue(single);
-    f.capture.mockResolvedValueOnce('b'.repeat(40)).mockResolvedValueOnce(reviewed).mockResolvedValue(later);
+    f.capture.mockResolvedValueOnce('b'.repeat(40)).mockResolvedValueOnce(captured).mockResolvedValue(later);
     if (recheck !== 'none') f.rebase.mockResolvedValue({ kind: 'clean', preRebaseSha: single, postRebaseSha: REBASED_HEAD });
-    if (recheck === 'fails') f.run.mockImplementation(async () => checkResult(f.rebase.mock.calls.length ? 1 : 0));
+    if (recheck === 'fails') f.run.mockResolvedValueOnce(checkResult(1));
     expect((await f.invoke()).status).toBe('pr_opened');
     const published = recheck === 'passes' ? REBASED_HEAD : single;
-    expect(f.squash.mock.calls.map(([args]) => [args.base, args.commit])).toEqual([['main', reviewed]]);
-    expect(f.diff.mock.calls.map(call => call[2])).toEqual([reviewed, published]);
-    expect(f.rebase.mock.calls[0]?.[0].commit).toBe(single);
-    if (recheck === 'fails') expect(f.gitCommand.mock.calls.map(call => call[0])).toContainEqual(['reset', '--hard', reviewed]);
+    expect(f.squash.mock.calls.map(([args]) => [args.base, args.commit])).toEqual([['main', captured]]);
+    expect(f.rebase.mock.calls.map(([args]) => args.commit)).toEqual([single]);
+    expect(f.candidate.mock.calls.map(([, commit]) => commit)).toEqual(recheck === 'fails' ? [REBASED_HEAD, single] : [published]);
+    expect(f.primary).toHaveBeenCalledTimes(1); // Failing only on the latest main needs no fix-up.
+    expect(f.diff.mock.calls.map(call => call[2])).toEqual([published, published]);
     expect(f.push.mock.calls[0]?.[0].sourceCommit).toBe(published);
+  });
+
+  it('installs the dependencies the commit asks for before its check, and never checks without them', async () => {
+    const open = f.candidate.getMockImplementation()!;
+    f.candidate.mockImplementation(async (options, commit) => ({ ...await open(options, commit), installCommand: 'fixture install' }));
+    expect((await f.invoke()).status).toBe('pr_opened');
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual(['fixture install', 'bun run check']);
+    f.run.mockClear(); f.push.mockClear();
+    f.run.mockImplementation(async command => checkResult(command === 'fixture install' ? 1 : 0));
+    expect((await f.invoke()).status).toBe('check_failed');
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual(['fixture install', 'fixture install']); // The second is after the fix-up.
+    expect(f.primary.mock.calls.at(-1)?.[0].task).toContain('$ fixture install');
+    expect(f.push).not.toHaveBeenCalled();
+  });
+
+  it('expects the branch the run started from when it pushes, and opens no PR if that moved', async () => {
+    const before = 'c'.repeat(40), theirs = 'd'.repeat(40);
+    f.remoteBranch.mockResolvedValue(before);
+    f.primary.mockImplementationOnce(async () => { f.remoteBranch.mockResolvedValue(theirs); return loopResult('finished'); });
+    f.push.mockImplementationOnce(async args => { throw new git.BranchMovedError(args.branch, args.expectedRemote, theirs); });
+    const result = await f.invoke();
+    expect(result.status).toBe('blocked'); expect(result.summary).toContain('left it alone');
+    expect(f.push.mock.calls.map(([args]) => args.expectedRemote)).toEqual([before]);
+    expect(f.openPr).not.toHaveBeenCalled(); expect(f.postComment).toHaveBeenCalledTimes(1);
+    expect(getTicket(f.db, issue.id)?.terminal_state).toBe('escalated');
+  });
+
+  it('deletes the checkouts whether the run succeeds or fails', async () => {
+    await f.invoke(); expect(f.discard.mock.calls.map(([path]) => path)).toEqual(['/offline/workspaces/FIX-1']);
+    f.push.mockRejectedValueOnce(new Error('fixture push failed'));
+    await expect(f.invoke()).rejects.toThrow('fixture push failed'); expect(f.discard).toHaveBeenCalledTimes(2);
+    f.discard.mockRejectedValueOnce(new Error('fixture disk error')); // Never hides what the run did.
+    expect((await f.invoke()).status).toBe('pr_opened');
   });
 
   it('keeps all legacy base choices on main when the host does not select a base', async () => {
@@ -1197,7 +1235,7 @@ describe('CODE ordinary executor cleanup fence through the real reviewer', () =>
           expect(physicalRequests).toBe(1);
           expect(f.review).toHaveBeenCalledTimes(1);
           expect(f.db.query('SELECT verdict FROM review_passes').all()).toEqual([{verdict:'failed'}]);
-          expect(f.complete).not.toHaveBeenCalled(); expect(f.rebase).not.toHaveBeenCalled();
+          expect(f.complete).not.toHaveBeenCalled(); expect(f.rebase).toHaveBeenCalledTimes(1);
           expect(f.push).not.toHaveBeenCalled(); expect(f.openPr).not.toHaveBeenCalled();
           expect(f.postComment).not.toHaveBeenCalled();
           const row = f.db.query<{payload_json:string},[]>('SELECT payload_json FROM events WHERE event_type = \'executor_cleanup_uncertain\'').get();
@@ -1232,7 +1270,7 @@ describe('CODE ordinary executor cleanup fence through the real reviewer', () =>
       });
       await expect(ledger.withSpendScope(issue.id,()=>f.invoke())).rejects.toThrow('executor_cleanup_uncertain');
       expect(physicalRequests).toBe(0); expect(ledger.status(issue.id)?.attemptCount).toBe(0);
-      expect(f.review).toHaveBeenCalledTimes(1); expect(f.rebase).not.toHaveBeenCalled();
+      expect(f.review).toHaveBeenCalledTimes(1); expect(f.rebase).toHaveBeenCalledTimes(1);
       expect(f.complete).not.toHaveBeenCalled(); expect(f.push).not.toHaveBeenCalled(); expect(f.openPr).not.toHaveBeenCalled();
       expect(f.db.query("SELECT COUNT(*) AS n FROM events WHERE event_type='review_decision'").get()).toEqual({n:0});
     } finally { ledger.close(); }

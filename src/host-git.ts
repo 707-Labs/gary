@@ -7,71 +7,64 @@
  * mounted read-write in the executor container, so everything in it, including
  * its .git directory, is model-controlled.
  *
- * Commits leave the workspace only through `captureCommit` in git.ts, a local
- * `git fetch` into the host clone. Git recomputes every object id on the way,
- * so forged objects, refs, attributes or replacements cannot change what the
- * host sees under a given commit id.
+ * Git follows many files in a .git directory to other places on the disk: HEAD
+ * and any other symbolic ref, commondir, alternates, a multi-pack-index,
+ * worktrees, config. So the host creates a workspace, hands it over, and from
+ * then on runs no Git command in it at all; `hostGitEnv` refuses.
  *
- * The host still runs a few commands in the workspace itself (reading HEAD and
- * status, serving that fetch, checking out a rebased commit). Their output is
- * not trusted; this module makes running them safe. Before each one it refuses
- * symlinks in .git, which could lead reads and writes elsewhere on this
- * machine, and replaces the config, which can name commands to run.
- *
- * Replacing the config reaches only the top-level .git. Repositories nested in
- * the workspace keep theirs, so no host command may recurse into submodules.
+ * Commits leave a workspace only through `captureCommit` in git.ts. It uses
+ * `copyCommit` below, which reads the commit id as plain text and copies files
+ * that can only be objects into a repository the host made. Fetching from that
+ * one recomputes every object id, so forged objects cannot change what the host
+ * sees under a given commit id.
  *
  * All of this assumes no container is writing to the workspace at that moment.
  * Executor commands are awaited, one whose container may have survived ends the
  * action (executors/cleanup-guard.ts), and containers left by an earlier run
  * are removed before a new workspace is created (releaseWorkspace).
  */
-import { existsSync, lstatSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { constants, copyFile, mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { throwIfExpired, type DeadlineOptions } from "./deadline.ts";
 
-function gitEnv(overrides: readonly (readonly [string, string])[]): Readonly<Record<string, string>> {
-  return Object.freeze({
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_TERMINAL_PROMPT: "0",
-    // The workspace config below describes a SHA-1 repository with file refs.
-    GIT_DEFAULT_HASH: "sha1",
-    GIT_DEFAULT_REF_FORMAT: "files",
-    GIT_CONFIG_COUNT: String(overrides.length),
-    ...Object.fromEntries(overrides.flatMap(([key, value], i) => [[`GIT_CONFIG_KEY_${i}`, key], [`GIT_CONFIG_VALUE_${i}`, value]])),
-  });
-}
-const HOST_ENV = gitEnv([["core.hooksPath", "/dev/null"]]);
-const WORKSPACE_ENV = gitEnv([
-  ["core.hooksPath", "/dev/null"],
-  // Background maintenance would outlive the command and read a config the
-  // container has rewritten since.
-  ["gc.auto", "0"],
-  ["maintenance.auto", "false"],
-]);
+const HOST_ENV: Readonly<Record<string, string>> = Object.freeze({
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+  // `copyCommit` reads a SHA-1 repository with file refs.
+  GIT_DEFAULT_HASH: "sha1",
+  GIT_DEFAULT_REF_FORMAT: "files",
+  // A replacement ref would show one commit's content under another's id.
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "core.hooksPath",
+  GIT_CONFIG_VALUE_0: "/dev/null",
+});
 
-export interface WorkspaceIdentity { readonly originUrl: string; readonly authorName: string; readonly authorEmail: string }
-/** Keyed by real path. Filled only when this process creates a workspace, never from its contents. */
-const workspaces = new Map<string, WorkspaceIdentity>();
+/** Real paths of the workspaces a container can write to, or could at some point. */
+const handedOver = new Set<string>();
 
-function quoted(value: string): string {
-  if (/[\x00-\x1f\x7f"\\]/.test(value)) throw new Error("invalid_host_git_config_value");
-  return `"${value}"`;
+/** From here on a container may write to this workspace. */
+export function handOver(worktreePath: string): void {
+  handedOver.add(realpathSync(worktreePath));
 }
 
-function configText(gitDir: string, workspace: WorkspaceIdentity): string {
-  // Same probe Git uses at init: HEAD always exists, so another spelling finds
-  // it only on a case-insensitive filesystem.
-  const ignoreCase = existsSync(join(gitDir, "hEaD"));
-  return [
-    "[core]", "\trepositoryformatversion = 0", "\tfilemode = true", "\tbare = false", "\tlogallrefupdates = true",
-    ...(ignoreCase ? ["\tignorecase = true"] : []),
-    ...(process.platform === "darwin" ? ["\tprecomposeunicode = true"] : []),
-    '[remote "origin"]', `\turl = ${quoted(workspace.originUrl)}`,
-    // The container commits with this identity; it receives no host environment.
-    "[user]", `\tname = ${quoted(workspace.authorName)}`, `\temail = ${quoted(workspace.authorEmail)}`,
-    "[commit]", "\tgpgsign = false", "",
-  ].join("\n");
+/** The host has just deleted what was at this path and made an empty repository there. */
+export function takeBack(worktreePath: string): void {
+  handedOver.delete(realpathSync(worktreePath));
+}
+
+/** Environment for one host Git command. Refuses to run one in a workspace a container has had. */
+export function hostGitEnv(cwd: string | undefined): Readonly<Record<string, string>> {
+  let directory: string | undefined;
+  try { directory = cwd === undefined ? undefined : realpathSync(cwd); } catch { /* Git reports the missing directory */ }
+  while (directory !== undefined) {
+    if (handedOver.has(directory)) throw new Error("host_git_in_container_workspace");
+    const parent = dirname(directory);
+    directory = parent === directory ? undefined : parent;
+  }
+  return HOST_ENV;
 }
 
 function assertPlainTree(directory: string): void {
@@ -82,34 +75,47 @@ function assertPlainTree(directory: string): void {
   }
 }
 
-/** Make a workspace's .git safe for the next host command, and return its path. */
-export function secureWorkspace(worktreePath: string): string {
-  const root = realpathSync(worktreePath);
-  const workspace = workspaces.get(root);
-  if (!workspace) throw new Error("workspace_not_registered");
-  const gitDir = join(root, ".git");
+const COMMIT_ID = /^[0-9a-f]{40}$/;
+/** Every part starts with a letter, digit or underscore, so none can be "..". */
+const BRANCH_REF = /^ref: (refs\/heads(?:\/[A-Za-z0-9_][A-Za-z0-9_.+@#=-]*)+)$/;
+
+/** The commit a workspace has checked out. HEAD may name a branch, and a branch must hold an id. */
+function readCommitId(gitDir: string): string {
+  const read = (path: string): string | undefined => {
+    const file = join(gitDir, path);
+    return lstatSync(file, { throwIfNoEntry: false })?.isFile() ? readFileSync(file, "utf8") : undefined;
+  };
+  const head = read("HEAD")?.trimEnd() ?? "";
+  const ref = head.match(BRANCH_REF)?.[1];
+  const id = ref === undefined ? head
+    : read(ref)?.trimEnd() ?? read("packed-refs")?.split("\n").find(line => line.slice(41) === ref)?.slice(0, 40) ?? "";
+  if (!COMMIT_ID.test(id)) throw new Error("workspace_head_unreadable");
+  return id;
+}
+
+/** Loose objects and packs. Nothing else in an object directory is needed, and some of it names other paths. */
+const OBJECT_FILES: readonly (readonly [directory: RegExp, file: RegExp])[] = [
+  [/^[0-9a-f]{2}$/, /^[0-9a-f]{38}$/],
+  [/^pack$/, /^pack-[0-9a-f]{40}\.(?:pack|idx)$/],
+];
+
+/**
+ * Copy a workspace's objects into `repository`, an empty bare repository the
+ * host made, and return the id of the commit the workspace has checked out.
+ * Neither is trusted: the caller fetches that id from `repository`.
+ */
+export async function copyCommit(worktreePath: string, repository: string, opts: DeadlineOptions = {}): Promise<string> {
+  const gitDir = join(realpathSync(worktreePath), ".git");
   assertPlainTree(gitDir);
-  // Both point Git at other directories: one for refs, one for borrowed objects.
-  for (const path of ["commondir", "objects/info/alternates"]) rmSync(join(gitDir, path), { force: true });
-  // Replace by rename, which fails if a directory is in the way.
-  const temporary = join(gitDir, `config.gary-${process.pid}-${crypto.randomUUID()}`);
-  try {
-    writeFileSync(temporary, configText(gitDir, workspace), { flag: "wx", mode: 0o644 });
-    renameSync(temporary, join(gitDir, "config"));
-  } finally {
-    rmSync(temporary, { force: true });
+  const commit = readCommitId(gitDir);
+  for (const directory of readdirSync(join(gitDir, "objects"))) {
+    const files = OBJECT_FILES.find(([name]) => name.test(directory))?.[1];
+    if (!files) continue;
+    await mkdir(join(repository, "objects", directory), { recursive: true });
+    for (const file of readdirSync(join(gitDir, "objects", directory))) {
+      throwIfExpired(opts);
+      if (files.test(file)) await copyFile(join(gitDir, "objects", directory, file), join(repository, "objects", directory, file), constants.COPYFILE_FICLONE);
+    }
   }
-  return gitDir;
-}
-
-export function registerWorkspace(worktreePath: string, workspace: WorkspaceIdentity): void {
-  workspaces.set(realpathSync(worktreePath), workspace);
-}
-
-/** Environment for one host Git command. In a workspace, secures it first. */
-export function hostGitEnv(cwd: string | undefined): Readonly<Record<string, string>> {
-  let root: string | undefined;
-  try { root = cwd === undefined ? undefined : realpathSync(cwd); } catch { /* Git reports the missing directory */ }
-  if (root === undefined || !workspaces.has(root)) return HOST_ENV;
-  return { ...WORKSPACE_ENV, GIT_DIR: secureWorkspace(root), GIT_WORK_TREE: root };
+  return commit;
 }

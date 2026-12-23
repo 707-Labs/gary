@@ -90,8 +90,10 @@ workspace (two humans). read this before running your own:
   is still a different runtime and must not be confused with this deployment.
 - **Ticket mode isolation.** model-written commands run in Docker without
   network, in a clone made for that ticket. gary copies the resulting commit into
-  a separate clone the container cannot reach, and reviews, rebases and pushes it
-  from there (`src/host-git.ts`). what this does not cover, so github ci and a
+  a separate clone the container cannot reach, and rebases and pushes it from
+  there (`src/host-git.ts`). the check and the reviewer get a clean checkout of
+  exactly the commit that is pushed (`src/candidate.ts`). if someone else pushes
+  to the branch meanwhile, gary leaves it alone. what this does not cover, so github ci and a
   human review still matter:
   - the check that runs in the container can be fooled by the code it checks.
   - the reviewer model sees the first 30,000 characters of a diff. images and

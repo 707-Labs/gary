@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { captureCommit, createWorktree, ensureBareClone, gitMust, gitRun, rebaseOntoFreshBase } from "../src/git.ts";
+import { captureCommit, createWorktree, ensureBareClone, rebaseOntoFreshBase } from "../src/git.ts";
+
+/** Plain Git for the remote and for the agent. Gary's own wrapper refuses to run in a workspace. */
+async function gitMust(args: string[], opts: { cwd?: string } = {}) {
+  const child = Bun.spawn(["git", ...args], { ...opts, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${stderr}`);
+  return { stdout };
+}
 
 async function init(dir: string, bare = false) {
   // -b main: don't depend on the machine's init.defaultBranch
@@ -48,7 +56,6 @@ describe("rebaseOntoFreshBase", () => {
   it("returns no_op when main hasn't moved", async () => {
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
       branch: "feat",
       commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
@@ -66,7 +73,6 @@ describe("rebaseOntoFreshBase", () => {
     const preFeat = (await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim();
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
       branch: "feat",
       commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
@@ -77,14 +83,15 @@ describe("rebaseOntoFreshBase", () => {
     expect(r.preRebaseSha).toBe(preFeat);
     expect(r.postRebaseSha).not.toBe(preFeat);
 
-    // Both files exist on the rebased branch.
-    const files = (await gitMust(["ls-tree", "-r", "--name-only", "HEAD"], { cwd: worktree })).stdout.trim().split("\n");
+    // Both files exist in the rebased commit, and the agent's workspace is as it was.
+    expect((await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim()).toBe(preFeat);
+    const files = (await gitMust(["ls-tree", "-r", "--name-only", r.postRebaseSha], { cwd: local })).stdout.trim().split("\n");
     expect(files).toContain("a.txt");
     expect(files).toContain("b.txt");
     expect(files).toContain("feat.txt");
   });
 
-  it("returns conflict and aborts cleanly when rebase conflicts", async () => {
+  it("returns conflict and changes nothing when the rebase conflicts", async () => {
     // Feature branch already touches feat.txt. Make main also touch feat.txt
     // with incompatible content.
     writeFileSync(join(origin, "feat.txt"), "main-version\n");
@@ -98,7 +105,6 @@ describe("rebaseOntoFreshBase", () => {
 
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
       branch: "feat",
       commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
@@ -108,17 +114,10 @@ describe("rebaseOntoFreshBase", () => {
     if (r.kind !== "conflict") return;
     expect(r.preRebaseSha).toBe(preFeat);
 
-    // Worktree HEAD is still where it was; rebase was aborted, no half-state.
+    // The workspace is as it was, with no half-state.
     const head = (await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim();
     expect(head).toBe(preFeat);
 
-    // No in-progress rebase artifacts.
-    const status = await gitRun(["status", "--porcelain=v1"], { cwd: worktree });
-    expect(status.exitCode).toBe(0);
-    const inProgress = await gitRun(["rev-parse", "--git-path", "rebase-merge"], { cwd: worktree });
-    // The path is reported either way; what matters is that it doesn't exist.
-    const path = inProgress.stdout.trim();
-    const fs = await import("node:fs");
-    expect(fs.existsSync(path)).toBe(false);
+    expect((await gitMust(["status", "--porcelain=v1"], { cwd: worktree })).stdout).toBe("");
   });
 });

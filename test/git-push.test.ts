@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gitMust, pushBranch } from '../src/git.ts';
+import { BranchMovedError, gitMust, pushBranch } from '../src/git.ts';
 
 const dispose: Array<() => void> = [];
 afterEach(() => { for (const close of dispose.splice(0).reverse()) close(); });
@@ -47,19 +47,11 @@ function real(argv, cwd = process.cwd()) {
   return result;
 }
 const result = real(args);
-if (args[0] === 'ls-remote' && result.status === 0) {
-  if (process.env.GARY_PUSH_MOVE_LOCAL) {
-    const move = real(['update-ref', 'refs/heads/' + process.env.GARY_PUSH_BRANCH, process.env.GARY_PUSH_MOVE_LOCAL]);
-    if (move.status !== 0) { process.stderr.write(move.stderr); process.exit(move.status ?? 1); }
-  }
-  if (process.env.GARY_PUSH_MOVE_REMOTE) {
-    const move = real(['push', process.env.GARY_PUSH_REMOTE, process.env.GARY_PUSH_MOVE_REMOTE + ':refs/heads/' + process.env.GARY_PUSH_BRANCH]);
-    if (move.status !== 0) { process.stderr.write(move.stderr); process.exit(move.status ?? 1); }
-  }
-}
+// The push arrived, but the connection broke before the answer did.
+if (args[0] === 'push' && process.env.GARY_PUSH_LOSE_ANSWER) { process.stderr.write('connection reset'); process.exit(128); }
 process.stdout.write(result.stdout); process.stderr.write(result.stderr); process.exit(result.status ?? 1);
 `, { mode: 0o755 });
-  const args = { bareDir: local, freshTokenUrl: remote, branch: BRANCH,
+  const args = { bareDir: local, freshTokenUrl: remote, branch: BRANCH, expectedRemote: base as string | null,
     env: { ...env, PATH: `${bin}:${process.env.PATH ?? ''}`, GARY_PUSH_REAL_GIT: realGit,
       GARY_PUSH_CALLS: callsPath, GARY_PUSH_BRANCH: BRANCH, GARY_PUSH_REMOTE: remote },
     deadlineMs: Date.now() + 15_000 };
@@ -69,25 +61,36 @@ process.stdout.write(result.stdout); process.stderr.write(result.stderr); proces
   return { local, remote, base, approved, moved, args, calls, remoteHead, run };
 }
 
-test('pushes the approved immutable commit when the local branch moves after remote lookup', async () => {
+test('pushes the approved commit, whatever the local branch points at, expecting what the run started from', async () => {
   const f = await fixture();
-  const args = { ...f.args, sourceCommit: f.approved, env: { ...f.args.env, GARY_PUSH_MOVE_LOCAL: f.moved } };
-  await pushBranch(args);
-  expect((await f.run(['rev-parse', BRANCH])).stdout.trim()).toBe(f.moved);
+  await f.run(['reset', '--hard', f.moved]);
+  await pushBranch({ ...f.args, sourceCommit: f.approved });
   expect(await f.remoteHead()).toBe(f.approved);
   expect((await f.run(['show', `${BRANCH}:result.txt`], f.remote)).stdout).toBe('reviewed and checked\n');
-  expect(f.calls()).toEqual([
-    ['ls-remote', f.remote, `refs/heads/${BRANCH}`],
-    ['push', f.remote, `${f.approved}:refs/heads/${BRANCH}`, `--force-with-lease=${BRANCH}:${f.base}`],
-  ]);
+  expect(f.calls()).toEqual([['push', f.remote, `${f.approved}:refs/heads/${BRANCH}`, `--force-with-lease=${BRANCH}:${f.base}`]]);
 });
 
-test('immutable source still rejects a changed remote branch through the explicit lease', async () => {
+test('leaves a branch alone that moved, appeared or was deleted since the run started', async () => {
   const f = await fixture();
-  const args = { ...f.args, sourceCommit: f.approved, env: { ...f.args.env, GARY_PUSH_MOVE_REMOTE: f.moved } };
-  await expect(pushBranch(args)).rejects.toThrow('stale info');
-  expect(await f.remoteHead()).toBe(f.moved);
-  expect(f.calls().at(-1)).toEqual(['push', f.remote, `${f.approved}:refs/heads/${BRANCH}`, `--force-with-lease=${BRANCH}:${f.base}`]);
+  await f.run(['push', f.remote, `${f.moved}:refs/heads/${BRANCH}`]);
+  for (const expectedRemote of [f.base, null]) {
+    const error = await pushBranch({ ...f.args, sourceCommit: f.approved, expectedRemote }).catch(err => err);
+    expect(error).toBeInstanceOf(BranchMovedError); expect(error).toMatchObject({ branch: BRANCH, expected: expectedRemote, actual: f.moved });
+    expect(await f.remoteHead()).toBe(f.moved);
+  }
+  await f.run(['update-ref', '-d', `refs/heads/${BRANCH}`], f.remote);
+  await expect(pushBranch({ ...f.args, sourceCommit: f.approved })).rejects.toMatchObject({ name: 'BranchMovedError', actual: null });
+  await expect(f.remoteHead()).rejects.toThrow();
+});
+
+test('a push whose answer was lost counts as done; any other failure is reported as it is', async () => {
+  const f = await fixture();
+  await pushBranch({ ...f.args, sourceCommit: f.approved, env: { ...f.args.env, GARY_PUSH_LOSE_ANSWER: '1' } } as Parameters<typeof pushBranch>[0]);
+  expect(await f.remoteHead()).toBe(f.approved);
+  writeFileSync(join(f.remote, 'hooks/pre-receive'), '#!/bin/sh\necho protected branch >&2; exit 1\n', { mode: 0o755 });
+  const error = await pushBranch({ ...f.args, sourceCommit: f.moved, expectedRemote: f.approved }).catch(err => err);
+  expect(error).not.toBeInstanceOf(BranchMovedError); expect(String(error)).toContain('protected branch'); expect(await f.remoteHead()).toBe(f.approved);
+  await expect(pushBranch({ ...f.args, freshTokenUrl: `${f.remote}-gone`, sourceCommit: f.moved })).rejects.toThrow('git push');
 });
 
 test('malformed source commits reject before every Git command', async () => {
@@ -105,7 +108,7 @@ test('malformed source commits reject before every Git command', async () => {
 test('immutable source creates a previously absent branch using an empty explicit lease', async () => {
   const f = await fixture();
   await f.run(['update-ref', '-d', `refs/heads/${BRANCH}`], f.remote);
-  await pushBranch({ ...f.args, sourceCommit: f.approved });
+  await pushBranch({ ...f.args, sourceCommit: f.approved, expectedRemote: null });
   expect(await f.remoteHead()).toBe(f.approved);
   expect(f.calls().at(-1)).toEqual(['push', f.remote, `${f.approved}:refs/heads/${BRANCH}`, `--force-with-lease=${BRANCH}:`]);
 });

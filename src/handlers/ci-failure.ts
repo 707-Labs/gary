@@ -8,6 +8,7 @@ import { composeSystemPrompt } from "../agent/prompts.ts";
 import { ExecutorCleanupGuard } from "../executors/cleanup-guard.ts";
 import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
+  BranchMovedError,
   captureCommit,
   createWorktree,
   ensureBareClone,
@@ -21,6 +22,7 @@ import {
   loadSkillIndex,
 } from "../skills.ts";
 import type { DB } from "../state/db.ts";
+import { reportBranchMoved } from "./branch-moved.ts";
 import { countActionsSince, setTerminalState } from "../state/queries.ts";
 
 const BASE_BRANCH = "main";
@@ -59,7 +61,7 @@ export interface CiFailureHandlerArgs {
 }
 
 export interface CiFailureHandlerResult {
-  status: "fix_pushed" | "no_changes" | "agent_failed" | "max_attempts";
+  status: "fix_pushed" | "no_changes" | "agent_failed" | "max_attempts" | "branch_moved";
   attempts: number;
   summary: string | null;
 }
@@ -192,12 +194,21 @@ export async function runCiFailureHandler(
   // Push the fix.
   const freshUrl = await deps.github.cloneUrl(owner, name);
   deps.assertCanPublish?.();
-  await pushBranch({
-    bareDir,
-    freshTokenUrl: freshUrl,
-    branch: args.branch,
-    sourceCommit: commit,
-  });
+  try {
+    await pushBranch({
+      bareDir,
+      freshTokenUrl: freshUrl,
+      branch: args.branch,
+      sourceCommit: commit,
+      expectedRemote: startCommit,
+    });
+  } catch (err) {
+    if (!(err instanceof BranchMovedError)) throw err;
+    // Not a failed attempt: CI runs again on the new head, and a new failure
+    // there starts a new run.
+    await reportBranchMoved(deps.linear, args, err);
+    return { status: "branch_moved", attempts: attemptsSoFar + 1, summary: loopResult.summary };
+  }
 
   return {
     status: "fix_pushed",

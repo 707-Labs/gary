@@ -50,7 +50,8 @@ reviewer agent (same OpenRouter model as the primary since the
 subscription providers were retired, so its blind spots are correlated;
 `GARY_REVIEWER_PROVIDER_ORDER` defaults to `openrouter`) reviews the
 diff before push. It has read+run+submit_review tools — it can verify
-claims by running tests/queries/fetches but cannot edit code.
+claims by running tests/queries/fetches but cannot edit code. All of them
+work on a checkout of the commit that will be pushed, not on the agent's files.
 
 The reviewer's mandate is narrow: it can only block on bug-class
 findings (wrong code path, unverified claim, half-wired feature,
@@ -70,8 +71,8 @@ code findings or trigger another fixup. Record both failed attempts in
 publication; calibration is via the `review_passes` table.
 
 Files: `src/review/{precheck.ts, tools.ts, prompts.ts, runner.ts}`,
-`src/state/review-queries.ts`. Wired in `src/handlers/code.ts` between
-`ensurePostFinishCheckPasses` and the rebase block.
+`src/state/review-queries.ts`. Wired in `src/handlers/code.ts` after
+`ensurePostFinishCheckPasses`, on the commit that passed.
 
 ## Key files
 
@@ -89,14 +90,16 @@ Files: `src/review/{precheck.ts, tools.ts, prompts.ts, runner.ts}`,
 
 ## Gotchas
 
-- **Two repositories per ticket**: `~/.gary/repos/host-only/<repo>.git` is the host's bare clone, where review, rebase and push happen and the only place a GitHub token is used. Never mount it in a container. `~/.gary/workspaces/<ticket>` is a standalone clone the container can write, so nothing in it is trusted, `.git` included. Commits cross only through `captureCommit` in `src/git.ts`; pass the id it returns to `getDiff`, `squashReviewed` and `pushBranch`. The bare clone keeps branches at `refs/heads/*`, so the base is `main`, not `origin/main`.
+- **Two repositories per ticket**: `~/.gary/repos/host-only/<repo>.git` is the host's bare clone, where squash, rebase and push happen and the only place a GitHub token is used. Never mount it in a container. `~/.gary/workspaces/<ticket>` is a standalone clone the container can write, so nothing in it is trusted, `.git` included. Commits cross only through `captureCommit` in `src/git.ts`, which copies object files and nothing else; pass the id it returns on. The bare clone keeps branches at `refs/heads/*`, so the base is `main`, not `origin/main`.
 - **Workspaces are never reused**: every run deletes the workspace and starts from the host clone, so unpushed work from a failed run is dropped. Call `releaseWorkspace` before `createWorktree`: it removes containers a crashed run left on that path, and needs Docker to be up when `GARY_EXECUTOR=docker`.
-- **A new PR has one commit**: `squashReviewed` turns the approved tree into a single commit, because history can hide things the reviewed diff does not show. The original titles are listed in its message. The canary's strict mode publishes the checked commit unchanged.
+- **A new PR has one commit**: `squashReviewed` turns the agent's tree into a single commit before it is checked and reviewed, because history can hide things the reviewed diff does not show. The original titles are listed in its message. The canary's strict mode publishes the checked commit unchanged.
 - **Linear duplicate attachments**: Linear auto-detects `[TICKET]` in PR bodies and creates an attachment. Our manual `addPrAttachment` then 409s. The handler swallows duplicate errors — see `src/handlers/code.ts`.
 - **bun:sqlite strict mode**: parameters are passed without `$` prefix: `query.run({ key: value })`, not `{ $key: value }`. SQL still uses `$key` style.
-- **Gary's pushes run no Git hooks.** mulligan-labs has a pre-push hook that runs `bun run check`, but it lives in the workspace, so the host does not run it. `code.ts` runs the same command in the container after the agent finishes; if it fails, a fix-up agent loop (15 iter cap) gets the failure output as a new task and tries to recover. If it still fails, Gary escalates with a tail of the check output. See `ensurePostFinishCheckPasses` in `src/handlers/code.ts`. Follow-up pushes (`ci-failure.ts`, `pr-review.ts`) run no check of their own; GitHub CI is their gate.
-- **Host commands in a workspace** go through `gitRun`/`gitMust`, which replace its Git config first (`src/host-git.ts`), so `git config` there does not last. Their output is not trusted. Repositories nested in the workspace keep their own config, so no host command may recurse into submodules: `git fetch` needs `--no-recurse-submodules` and `git status` needs `--ignore-submodules=dirty`.
-- **Rebase onto fresh main happens between post-finish check and push** (`rebaseOntoFreshBase` in `src/git.ts`). Degrades gracefully: rebase conflict → push un-rebased branch + warn; post-rebase check fails → reset the workspace to the reviewed commit + push pre-rebase + warn. Never fails the run.
+- **Gary's pushes run no Git hooks.** mulligan-labs has a pre-push hook that runs `bun run check`, but it lives in the workspace, so the host does not run it. `code.ts` runs the same command in a container after the agent finishes, on a clean checkout of the commit (see below); if it fails, a fix-up agent loop (15 iter cap) gets the failure output as a new task and tries to recover. If it still fails, Gary escalates with a tail of the check output. See `ensurePostFinishCheckPasses` in `src/handlers/code.ts`. Follow-up pushes (`ci-failure.ts`, `pr-review.ts`) run no check of their own; GitHub CI is their gate.
+- **No host Git in a workspace**: once `createWorktree` or `checkOutCommit` has handed a directory to a container, `gitRun`/`gitMust` throw `host_git_in_container_workspace` there (`src/host-git.ts`). Git follows HEAD, other refs, `commondir`, `alternates` and more to wherever they point. To inspect the agent's work, run Git in its container and treat the output as a claim, or call `captureCommit` and look at the host clone.
+- **What is checked and reviewed is what is pushed** (`src/candidate.ts`). `checkWork` in `code.ts` captures the agent's last commit, squashes it, rebases it onto fresh main (`rebaseOntoFreshBase`), and checks out that exact commit in two directories next to the workspace: `<ticket>.source`, where nothing ever runs and which the reviewer's read, search and list tools use, and `<ticket>.run`, which is made equal to it before every command. Dependencies are installed there from the commit's lockfile, offline. Nothing changes the commit after that. If the rebase conflicts, or the check fails only on the new main, the un-rebased commit is checked, reviewed and pushed instead. Never check or review the agent's own workspace.
+- **Uncommitted work fails the check**: files the agent changed or created but did not commit (`.gitignore` applies) start a fix-up that lists them, and `check_failed` if they are still there afterwards. In strict mode they stop the run. Follow-ups (`ci-failure.ts`, `pr-review.ts`) push the last commit without looking for them.
+- **A push never replaces someone else's commits**: `pushBranch` needs `expectedRemote`, the commit the branch was at when the run started. If it moved, nothing is pushed, `BranchMovedError` is thrown and Gary says so on the ticket. A new coding run still replaces a branch that was there before it started; that is how a ticket is picked back up.
 - **Stale PR nudging** is priority 7 in `src/priority.ts`. Fires when an open, non-draft PR has CI green, no pending review comments, and has been open longer than `STALE_PR_HOURS` (default 72). The `openedAt` timestamp is carried on `DerivedPrState` but deliberately NOT included in `fingerprintDerivedState`'s canonical — it's constant per PR, so adding it would only bloat the hash. Idempotence comes from the action cache: once Gary nudges, the fingerprint stays stable until something material changes (new commit, CI flip, new comment, new Linear comment), so he won't re-nudge.
 - **GitHub App create form drops permissions**: the create wizard often saves an App with no permissions even when you set them. Set them again on the live Permissions page after creation, then accept the new permissions on the installation.
 - **voice.md is cached at module init** (`src/agent/prompts.ts`). Restart Gary to pick up changes.

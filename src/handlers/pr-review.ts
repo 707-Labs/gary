@@ -12,6 +12,7 @@ import { composeSystemPrompt } from "../agent/prompts.ts";
 import { ExecutorCleanupGuard } from "../executors/cleanup-guard.ts";
 import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
+  BranchMovedError,
   captureCommit,
   createWorktree,
   ensureBareClone,
@@ -24,6 +25,7 @@ import {
   loadSkillIndex,
 } from "../skills.ts";
 import type { DB } from "../state/db.ts";
+import { reportBranchMoved } from "./branch-moved.ts";
 import { markPrCommentsResponded } from "../state/queries.ts";
 
 const PR_REVIEW_TASK_INSTRUCTIONS = `A reviewer has left comments on your open PR. Your job: read the comments, decide whether each is a question/discussion or a concrete change request, then respond.
@@ -198,12 +200,21 @@ export async function runPrReviewHandler(
   if (pushed) {
     const freshUrl = await deps.github.cloneUrl(owner, name);
     deps.assertCanPublish?.();
-    await pushBranch({
-      bareDir,
-      freshTokenUrl: freshUrl,
-      branch: args.branch,
-      sourceCommit: headAfter,
-    });
+    try {
+      await pushBranch({
+        bareDir,
+        freshTokenUrl: freshUrl,
+        branch: args.branch,
+        sourceCommit: headAfter,
+        expectedRemote: headBefore,
+      });
+    } catch (err) {
+      // Fail the action before replying: the reply describes a commit that is
+      // not there. The comments stay pending, so the next tick starts again
+      // from the branch as it is now.
+      if (err instanceof BranchMovedError) await reportBranchMoved(deps.linear, args, err);
+      throw err;
+    }
   }
 
   // Always post the agent's reply on the PR.

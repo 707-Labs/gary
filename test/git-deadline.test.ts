@@ -5,11 +5,12 @@ import { join } from "node:path";
 import { DeadlineExceededError } from "../src/deadline.ts";
 import {
   captureCommit,
+  checkOutCommit,
   createWorktree,
   ensureBareClone,
   getCommitLog,
   getDiff,
-  getHeadSha,
+  getRemoteBranch,
   gitMust,
   gitRun,
   hasCommitsAhead,
@@ -136,10 +137,13 @@ describe("git deadlines", () => {
       freshTokenUrl: join(root, "origin"),
       commit: "a".repeat(40),
       sourceCommit: "a".repeat(40),
+      expectedRemote: null,
     };
     const actions = [
       () => ensureBareClone(args),
       () => createWorktree(args),
+      () => checkOutCommit(args),
+      () => getRemoteBranch(args),
       () => rebaseOntoFreshBase(args),
       () => pushBranch(args),
       () => captureCommit(args),
@@ -147,7 +151,6 @@ describe("git deadlines", () => {
       () => hasCommitsAhead(args.bareDir, "main", args.commit, opts),
       () => getDiff(args.bareDir, "main", args.commit, opts),
       () => getCommitLog(args.bareDir, "main", args.commit, opts),
-      () => getHeadSha(worktreePath, opts),
     ];
     for (const action of actions) {
       await expect(action()).rejects.toBeInstanceOf(DeadlineExceededError);

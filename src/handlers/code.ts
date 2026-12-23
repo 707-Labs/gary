@@ -9,8 +9,10 @@ import { GLMClient } from "../adapters/glm.ts";
 import type { AssignedIssue, IssueComment, LinearAdapter } from "../adapters/linear.ts";
 import { type AgentLoopArgs, type AgentLoopResult, type PhaseSpec, runAgentLoop, type RunLogEntry } from "../agent/loop.ts";
 import { composeSystemPrompt } from "../agent/prompts.ts";
+import { discardCandidate, listUncommitted, openCandidate, type Candidate } from "../candidate.ts";
 import {
   assertRemoteBase,
+  BranchMovedError,
   captureCommit,
   validatePinnedGitBase,
   type PinnedGitBase,
@@ -18,7 +20,7 @@ import {
   ensureBareClone,
   getCommitLog,
   getDiff,
-  getHeadSha,
+  getRemoteBranch,
   gitMust,
   hasCommitsAhead,
   pushBranch,
@@ -118,7 +120,7 @@ Rules:
 - Run \`${checkCommand}\` and confirm it exits 0 BEFORE calling finish.
 - Only fix what's broken — don't refactor unrelated code.
 - If the failure is in code you didn't touch, investigate before assuming it's pre-existing. ${checkCommand === CHECK_COMMAND ? "The host runs the same command before it pushes, so anything failing here will block your push." : "The host requires this gate to pass before publication."}
-- Commit your fix-up changes before calling finish.
+- Commit your fix-up changes before calling finish. The host checks a clean checkout of your last commit, with dependencies installed from its lockfile. Anything you leave uncommitted is not in it, and will not be published.
 - First distinguish a changed-code failure from an existing repository failure or unavailable tooling/dependencies. Cite the first actionable error; do not change unrelated code to bypass an environment problem.
 - After two attempts reproduce the same failure without new evidence, call report_blocked with the error and partial progress. A blocked exit does not require a passing check.`;
 }
@@ -136,7 +138,7 @@ Rules:
 - If the ticket is ambiguous, make a reasonable choice and note it in finish()'s summary.
 - If you cannot complete or verify the task, call report_blocked with the concrete blocker, partial work, and what a human must resolve. Do not use finish() for partial progress.
 - Don't install new dependencies unless the ticket clearly requires it.
-- Commit your changes before calling finish.`;
+- Commit your changes before calling finish. The host checks, reviews and publishes your last commit from a clean checkout; leave nothing uncommitted.`;
 }
 
 export const PR_BODY_TASK_INSTRUCTIONS = `Write a PR body for the changes you just made. Use voice.md examples 5 (small, confident) and 6 (medium, with uncertainty) as your structural template — match that exact format. Pick the level of detail based on the size and certainty of this change.
@@ -357,7 +359,32 @@ export async function runCodeHandler(
     };
   } finally {
     budget.dispose();
+    try { await discardCandidate(resolve(deps.workspacesDir, args.issue.identifier), cleanupGuard); }
+    catch (err) { log.warn("could not delete the checkouts used for check and review", { issue: args.issue.identifier, error: err instanceof Error ? err.message : String(err) }); }
   }
+}
+
+/** A commit that passed the required check, in the checkout it passed in. */
+interface CheckedCandidate {
+  candidate: Candidate;
+  postRebaseCheck: CodePublicationReceipt["postRebaseCheck"];
+}
+type CheckOutcome =
+  | ({ passed: true } & CheckedCandidate)
+  /** The check failed, or it passed but the agent left work out of its commit. */
+  | { passed: false; result: ExecResult; uncommitted: readonly string[] };
+
+/** Install the commit's own dependencies, then run the required check on it. */
+async function checkCandidate(deps: CodeHandlerDeps, candidate: Candidate): Promise<ExecResult> {
+  const { installCommand, executor } = candidate;
+  if (installCommand) {
+    const opts = { timeoutMs: CHECK_TIMEOUT_MS };
+    const install = await (deps.verification ? deps.verification.run(installCommand, opts, bounded => executor.run(installCommand, bounded)) : executor.run(installCommand, opts));
+    if (install.exitCode !== 0 || install.timedOut) {
+      return { ...install, exitCode: install.exitCode || 1, stdout: `$ ${installCommand}\n${install.stdout}` };
+    }
+  }
+  return await runRequiredCheck(deps, executor);
 }
 
 type CodeBudget = ReturnType<typeof createDeadline>;
@@ -385,19 +412,17 @@ async function runCodeHandlerWithinDeadline(
   const baseRef = codeBase?.commit ?? baseBranch;
   const sameArtifact = (left: CodePublicationArtifact, right: CodePublicationArtifact) =>
     left.headSha === right.headSha && left.baseSha === right.baseSha && left.treeSha === right.treeSha;
+  // Both look at the agent's workspace. What gets checked, reviewed and pushed is
+  // the captured commit, so in strict mode a difference between them is an error.
   const observeArtifact = async (): Promise<CodePublicationArtifact> => {
     budget.throwIfExpired();
     try {
-      const refs = ["rev-parse", "HEAD", "HEAD^{tree}", `${codeBase ? "refs/heads/" : ""}${baseBranch}^{commit}`, `refs/heads/${branch}^{commit}`];
-      const before = await gitMust(refs, { ...budget, cwd: worktreePath });
-      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty"], { ...budget, cwd: worktreePath });
-      const after = await gitMust(refs, { ...budget, cwd: worktreePath });
-      const parts = before.stdout.trim().split("\n");
-      if (before.stdout !== after.stdout || status.stdout !== "" || parts.length !== 4
-          || parts.some(sha => !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) || parts[0] !== parts[3]
-          || (codeBase && parts[2] !== codeBase.commit)) throw new Error();
+      const headSha = await capture();
+      const parts = (await gitMust(["rev-parse", `${headSha}^{tree}`, `refs/heads/${baseBranch}^{commit}`], { ...budget, cwd: bareDir })).stdout.trim().split("\n");
+      if (parts.length !== 2 || parts.some(sha => !/^[a-f0-9]{40}$/.test(sha)) || (codeBase && parts[1] !== codeBase.commit)
+          || (await listUncommitted(executor)).length > 0) throw new Error();
       budget.throwIfExpired();
-      return { headSha: parts[0]!, treeSha: parts[1]!, baseSha: parts[2]!, worktreeClean: true };
+      return { headSha, treeSha: parts[0]!, baseSha: parts[1]!, worktreeClean: true };
     } catch { budget.throwIfExpired(); throw new Error("strict_publication_artifact_unverified"); }
   };
   let checkStartedArtifact: CodePublicationArtifact | undefined;
@@ -412,9 +437,7 @@ async function runCodeHandlerWithinDeadline(
   const observeGit = async (): Promise<CodeGitObservation> => {
     if (!deps.onPublicationReceipt) return { headSha: null, worktreeClean: null };
     try {
-      const head = await getHeadSha(worktreePath, budget);
-      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty"], { ...budget, cwd: worktreePath });
-      return { headSha: /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head) ? head : null, worktreeClean: status.stdout.length === 0 };
+      return { headSha: await capture(), worktreeClean: (await listUncommitted(executor)).length === 0 };
     } catch { return { headSha: null, worktreeClean: null }; }
   };
   let requiredCheck: CodePublicationReceipt["requiredCheck"] | undefined;
@@ -454,6 +477,11 @@ async function runCodeHandlerWithinDeadline(
     deadlineMs: budget.deadlineMs,
     signal: budget.signal,
   });
+
+  // An earlier run may have left the branch behind, and this one replaces it. If
+  // it changes after this point, someone else is using it: see pushBranch.
+  const limits = { deadlineMs: budget.deadlineMs, signal: budget.signal };
+  const remoteAtStart = await getRemoteBranch({ bareDir, freshTokenUrl: freshUrl, branch, ...limits });
 
   const viewer = await deps.github.getViewer();
   budget.throwIfExpired();
@@ -528,7 +556,7 @@ async function runCodeHandlerWithinDeadline(
   budget.throwIfExpired();
   if (loopResult.status === "timeout") throw new DeadlineExceededError();
 
-  const capture = () => captureCommit({ bareDir, worktreePath, branch, deadlineMs: budget.deadlineMs, signal: budget.signal });
+  const capture = () => captureCommit({ bareDir, worktreePath, branch, ...limits });
   const hasCommits = await hasCommitsAhead(bareDir, baseRef, await capture(), budget);
 
   if (loopResult.status !== "finished") {
@@ -555,20 +583,52 @@ async function runCodeHandlerWithinDeadline(
     return { status: "no_changes", branch, summary };
   }
 
+  const candidateOptions = { bareDir, worktreePath, branch, baseBranch, authorName: viewer.login, authorEmail, cleanupGuard, ...limits,
+    ...(deps.workspaceExecutorProfile ? { profile: deps.workspaceExecutorProfile } : {}) };
+  /** Check the agent's last commit in the form it would be published. */
+  const checkWork = async (): Promise<CheckOutcome> => {
+    await beforeRequiredCheck?.();
+    const captured = await capture();
+    // Strict mode publishes the agent's commit itself and has just refused uncommitted work.
+    if (strictArtifact) {
+      if (captured !== checkStartedArtifact?.headSha) throw new Error("strict_publication_artifact_changed");
+      const candidate = await openCandidate(candidateOptions, captured);
+      const result = await checkCandidate(deps, candidate);
+      if (result.exitCode !== 0) return { passed: false, result, uncommitted: [] };
+      await observeRequiredCheck?.(result);
+      return { passed: true, candidate, postRebaseCheck: "not_run" };
+    }
+    const uncommitted = await listUncommitted(executor);
+    const own = await squashReviewed({ bareDir, base: baseRef, commit: captured, ...limits });
+    const rebase = await rebaseOntoFreshBase({ bareDir, branch, commit: own, freshTokenUrl: await deps.github.cloneUrl(owner, name), baseBranch, ...limits });
+    if (rebase.kind === "conflict") {
+      log.warn("rebase onto main conflicted; using the un-rebased change", { issue: args.issue.identifier, branch });
+    }
+    // On the latest main if it passes there, else on the main it was written against.
+    if (rebase.kind === "clean" && uncommitted.length === 0) {
+      const candidate = await openCandidate(candidateOptions, rebase.postRebaseSha);
+      const result = await checkCandidate(deps, candidate);
+      if (result.exitCode === 0) {
+        await observeRequiredCheck?.(result);
+        return { passed: true, candidate, postRebaseCheck: result.timedOut ? "incomplete" : "passed" };
+      }
+      log.warn("check failed on the latest main; trying the un-rebased change", { issue: args.issue.identifier, branch, exitCode: result.exitCode });
+    }
+    const candidate = await openCandidate(candidateOptions, own);
+    const result = await checkCandidate(deps, candidate);
+    if (result.exitCode !== 0 || uncommitted.length > 0) return { passed: false, result, uncommitted };
+    await observeRequiredCheck?.(result);
+    return { passed: true, candidate, postRebaseCheck: rebase.kind === "clean" ? "failed_reverted" : "not_run" };
+  };
+
   // Trust-but-verify the check gate. The agent task instructions tell it
   // to run `bun run check` before finish, but it doesn't always honor that
-  // (see ERT-1645). Re-running here lets us catch the failure and feed it
+  // (see ERT-1645). Running it here lets us catch the failure and feed it
   // back to the agent for a fix-up cycle. Nothing later would catch it: host
   // Git skips the repo's pre-push hook (see host-git.ts).
-  const checkPassed = await ensurePostFinishCheckPasses(deps, args, {
-    executor,
-    system,
-    budget,
-    ...(beforeRequiredCheck ? { beforeRequiredCheck } : {}),
-    ...(observeRequiredCheck ? { observeRequiredCheck } : {}),
-  });
-  if (checkPassed !== "passed") {
-    return { status: checkPassed, branch, summary: loopResult.summary };
+  const checked = await ensurePostFinishCheckPasses(deps, args, { executor, system, budget, checkWork });
+  if (typeof checked === "string") {
+    return { status: checked, branch, summary: loopResult.summary };
   }
 
   // ===== reviewer pass =====
@@ -583,13 +643,11 @@ async function runCodeHandlerWithinDeadline(
     fingerprint: reviewFingerprint,
     baseRef,
     bareDir,
-    capture,
-    worktreePath,
+    checked,
+    checkWork,
     budget,
-    ...(beforeRequiredCheck ? { beforeRequiredCheck } : {}),
     ...(assertCheckedArtifact ? { assertCheckedArtifact } : {}),
     ...(getHostCheck ? { getHostCheck } : {}),
-    ...(observeRequiredCheck ? { observeRequiredCheck } : {}),
   });
   if (reviewOutcome.kind === "escalated") {
     return {
@@ -600,64 +658,19 @@ async function runCodeHandlerWithinDeadline(
   }
   const verificationReport = reviewOutcome.verificationReport;
   await assertCheckedArtifact?.();
-  // From here on publish what was approved, not what the workspace now holds.
-  // Strict mode publishes the checked commit itself, and only if nothing needs rebasing.
-  let publishCommit = strictArtifact ? reviewOutcome.commit : await squashReviewed({ bareDir, base: baseRef,
-    commit: reviewOutcome.commit, deadlineMs: budget.deadlineMs, signal: budget.signal });
+  // Publish the commit that was checked and approved. Nothing may change it after this.
+  const publishCommit = reviewOutcome.checked.candidate.commit;
+  const postRebaseCheck = reviewOutcome.checked.postRebaseCheck;
   if (strictArtifact && publishCommit !== checkedArtifact?.headSha) throw new Error("strict_publication_artifact_changed");
   const afterApproval = deps.onPublicationReceipt ? await observeGit() : { headSha: null, worktreeClean: null };
   if (deps.onPublicationReceipt) budget.throwIfExpired();
-  let postRebaseCheck: CodePublicationReceipt["postRebaseCheck"] = "not_run";
-
-  // Rebase onto fresh main so the PR opens on top of latest. Degrades
-  // gracefully: conflict → push un-rebased; check fails after rebase →
-  // revert and push pre-rebase. Never fails the run.
   const freshUrlForPush = await deps.github.cloneUrl(owner, name);
   budget.throwIfExpired();
-  const rebase = await rebaseOntoFreshBase({
-    bareDir,
-    worktreePath,
-    branch,
-    commit: publishCommit,
-    freshTokenUrl: freshUrlForPush,
-    baseBranch,
-    ...(codeBase ? { expectedBaseCommit: codeBase.commit } : {}),
-    deadlineMs: budget.deadlineMs,
-    signal: budget.signal,
-  });
   if (strictArtifact) {
-    if (rebase.kind !== "no_op" || rebase.sha !== checkedArtifact?.headSha) throw new Error("strict_publication_rebase_changed");
+    const rebase = await rebaseOntoFreshBase({ bareDir, branch, commit: publishCommit, freshTokenUrl: freshUrlForPush, baseBranch,
+      ...(codeBase ? { expectedBaseCommit: codeBase.commit } : {}), ...limits });
+    if (rebase.kind !== "no_op" || rebase.sha !== publishCommit) throw new Error("strict_publication_rebase_changed");
     await assertCheckedArtifact!();
-  }
-  if (rebase.kind === "conflict") {
-    log.warn("rebase onto main conflicted; pushing un-rebased branch", {
-      issue: args.issue.identifier,
-      branch,
-    });
-  } else if (rebase.kind === "clean") {
-    const recheck = await runRequiredCheck(deps, executor);
-    if (recheck.exitCode !== 0) {
-      postRebaseCheck = "failed_reverted";
-      log.warn("check failed after rebase; reverting and pushing pre-rebase", {
-        issue: args.issue.identifier,
-        branch,
-        exitCode: recheck.exitCode,
-      });
-      await gitMust(["reset", "--hard", reviewOutcome.commit], {
-        cwd: worktreePath,
-        deadlineMs: budget.deadlineMs,
-        signal: budget.signal,
-      });
-    } else {
-      publishCommit = rebase.postRebaseSha;
-      postRebaseCheck = recheck.timedOut ? "incomplete" : "passed";
-      log.info("rebased onto fresh main", {
-        issue: args.issue.identifier,
-        branch,
-        preRebaseSha: rebase.preRebaseSha,
-        postRebaseSha: rebase.postRebaseSha,
-      });
-    }
   }
 
   const diff = await getDiff(bareDir, baseRef, publishCommit, budget);
@@ -691,8 +704,16 @@ async function runCodeHandlerWithinDeadline(
     deadlineMs: budget.deadlineMs, signal: budget.signal });
   await assertCheckedArtifact?.();
   deps.assertCanPublish?.();
-  await pushBranch({ bareDir, freshTokenUrl: freshUrlForPush, branch, sourceCommit: publishCommit,
-    deadlineMs: budget.deadlineMs, signal: budget.signal });
+  try {
+    await pushBranch({ bareDir, freshTokenUrl: freshUrlForPush, branch, sourceCommit: publishCommit, expectedRemote: remoteAtStart, ...limits });
+  } catch (err) {
+    if (!(err instanceof BranchMovedError)) throw err;
+    // Another attempt would start from main and replace the branch, so a person has to ask for it.
+    log.warn("branch changed during the run; not pushing", { issue: args.issue.identifier, error: err.message });
+    const summary = `\`${branch}\` on ${args.repo} changed while i was working, so i left it alone and opened no PR. if you assign this back to me i'll start over and replace that branch, so move anything worth keeping off it first.`;
+    await escalateToReporter(deps, args, "branch_moved", summary);
+    return { status: "blocked", branch, summary };
+  }
   budget.throwIfExpired();
   const afterPush = deps.onPublicationReceipt ? await observeGit() : { headSha: null, worktreeClean: null };
   if (deps.onPublicationReceipt) budget.throwIfExpired();
@@ -908,30 +929,30 @@ interface FixupContext {
   executor: Executor;
   system: string;
   budget: CodeBudget;
-  observeRequiredCheck?: (result: ExecResult) => Promise<void>;
-  beforeRequiredCheck?: () => Promise<void>;
+  checkWork: () => Promise<CheckOutcome>;
 }
 
 /**
- * Run `bun run check`. If it fails, feed the failure back to the agent for
- * one fix-up cycle and re-check. All stages share the original deadline.
- * Unsuccessful outcomes have already been escalated before returning.
+ * Check the agent's last commit. If it fails, or work was left uncommitted, feed
+ * that back to the agent for one fix-up cycle and check again. All stages share
+ * the original deadline. Unsuccessful outcomes have already been escalated
+ * before returning.
  */
 async function ensurePostFinishCheckPasses(
   deps: CodeHandlerDeps,
   args: CodeHandlerArgs,
   ctx: FixupContext,
-): Promise<"passed" | "blocked" | "check_failed"> {
+): Promise<CheckedCandidate | "blocked" | "check_failed"> {
   const checkCommand = selectedCheckCommand(deps);
   ctx.budget.throwIfExpired();
-  await ctx.beforeRequiredCheck?.();
-  const first = await runRequiredCheck(deps, ctx.executor);
-  if (first.exitCode === 0) { await ctx.observeRequiredCheck?.(first); return "passed"; }
+  const first = await ctx.checkWork();
+  if (first.passed) return first;
 
   log.warn("post-finish check failed; running fix-up", {
     issue: args.issue.identifier,
-    exitCode: first.exitCode,
-    timedOut: first.timedOut,
+    exitCode: first.result.exitCode,
+    timedOut: first.result.timedOut,
+    uncommitted: first.uncommitted.length,
   });
 
   const fixupTask = renderCheckFixupTask(first, checkCommand);
@@ -972,9 +993,8 @@ async function ensurePostFinishCheckPasses(
   ctx.budget.throwIfExpired();
   if (fixupResult.status === "timeout") throw new DeadlineExceededError();
 
-  await ctx.beforeRequiredCheck?.();
-  const second = await runRequiredCheck(deps, ctx.executor);
-  if (second.exitCode === 0) { await ctx.observeRequiredCheck?.(second); return "passed"; }
+  const second = await ctx.checkWork();
+  if (second.passed) return second;
 
   log.warn("check still failing after fix-up; escalating", {
     issue: args.issue.identifier,
@@ -983,34 +1003,50 @@ async function ensurePostFinishCheckPasses(
   return "check_failed";
 }
 
-function renderCheckFixupTask(failed: { stdout: string; stderr: string }, checkCommand: string): string {
-  const combined = `${failed.stdout}\n${failed.stderr}`.trim();
+type FailedCheck = Extract<CheckOutcome, { passed: false }>;
+
+/** At most 50 paths, indented as a markdown list. */
+function listPaths(paths: readonly string[]): string {
+  return [...paths.slice(0, 50).map(path => `- ${path}`), ...(paths.length > 50 ? [`- and ${paths.length - 50} more`] : [])].join("\n");
+}
+
+function renderCheckFixupTask(failed: FailedCheck, checkCommand: string): string {
+  const uncommitted = failed.uncommitted.length === 0 ? "" : `These changes in your workspace are not in your last commit. Commit what belongs to the change and delete the rest:\n${listPaths(failed.uncommitted)}\n\n`;
+  if (failed.result.exitCode === 0) {
+    return `Your previous turn ended with finish(), and your last commit passes \`${checkCommand}\`, but you left work uncommitted. Only commits are published.\n\n${uncommitted}Then run \`${checkCommand}\` and call finish() again.`;
+  }
+  const combined = `${failed.result.stdout}\n${failed.result.stderr}`.trim();
   const truncated =
     combined.length > FIXUP_OUTPUT_BUDGET
       ? `${combined.slice(0, FIXUP_OUTPUT_BUDGET)}\n... (truncated)`
       : combined;
-  return `${checkFixupTaskInstructions(checkCommand)}\n\nMost recent \`${checkCommand}\` output:\n\n\`\`\`\n${truncated}\n\`\`\``;
+  return `${checkFixupTaskInstructions(checkCommand)}\n\n${uncommitted}Most recent \`${checkCommand}\` output, from a clean checkout of your last commit:\n\n\`\`\`\n${truncated}\n\`\`\``;
 }
 
 async function postCheckFailureEscalation(
   deps: CodeHandlerDeps,
   args: CodeHandlerArgs,
-  failed: { stdout: string; stderr: string },
+  failed: FailedCheck,
 ): Promise<void> {
   throwIfExpired(deps);
-  const tail = `${failed.stdout}\n${failed.stderr}`
+  const checkCommand = selectedCheckCommand(deps);
+  const uncommitted = failed.uncommitted.length === 0 ? [] : ["", "not in my last commit:", listPaths(failed.uncommitted)];
+  const tail = `${failed.result.stdout}\n${failed.result.stderr}`
     .trim()
     .split("\n")
     .slice(-25)
     .join("\n");
-  const body = [
-    `i thought i was done but \`${selectedCheckCommand(deps)}\` is still failing after a fix-up pass. bouncing — i'd want a human to look before i try again.`,
-    "",
-    "tail of the failure output:",
-    "```",
-    tail,
-    "```",
-  ].join("\n");
+  const body = (failed.result.exitCode === 0
+    ? [`i left work uncommitted, and still had after a fix-up pass. my last commit passes \`${checkCommand}\` without it, but i can't tell whether it's complete. bouncing — i'd want a human to look before i try again.`, ...uncommitted]
+    : [
+      `i thought i was done but \`${checkCommand}\` is still failing after a fix-up pass. bouncing — i'd want a human to look before i try again.`,
+      ...uncommitted,
+      "",
+      "tail of the failure output:",
+      "```",
+      tail,
+      "```",
+    ]).join("\n");
   try {
     await deps.linear.postComment(args.issue.id, body);
   } catch (err) {
@@ -1056,6 +1092,7 @@ async function escalateToReporter(
 ): Promise<void> {
   throwIfExpired(deps);
   const messages: Record<string, string> = {
+    branch_moved: "someone else changed my branch.",
     blocked: "i'm blocked and haven't verified this work. handing it back with the evidence below.",
     review_failed:
       "the reviewer couldn't complete after two attempts, so there's no review verdict for this revision. i've preserved the work and haven't opened a PR. handing it back for human review.",
@@ -1082,24 +1119,23 @@ async function escalateToReporter(
 }
 
 interface ReviewLoopCtx {
+  /** The agent's workspace, for fix-ups only. */
   executor: Executor;
   baseRef: string;
   bareDir: string;
-  /** Copies the workspace's HEAD into the host clone and returns its commit id. */
-  capture: () => Promise<string>;
+  /** The first commit to review. A fix-up replaces it with what `checkWork` returns. */
+  checked: CheckedCandidate;
+  checkWork: () => Promise<CheckOutcome>;
   primaryRunLog: readonly RunLogEntry[];
   reviewerGlm: GLMClient;
   fingerprint: string;
-  worktreePath: string;
   budget: CodeBudget;
-  observeRequiredCheck?: (result: ExecResult) => Promise<void>;
-  beforeRequiredCheck?: () => Promise<void>;
   assertCheckedArtifact?: () => Promise<void>;
   getHostCheck?: () => TrustedHostCheckReceipt;
 }
 
 type ReviewLoopOutcome =
-  | { kind: "approved"; commit: string; verificationReport: string }
+  | { kind: "approved"; checked: CheckedCandidate; verificationReport: string }
   | { kind: "escalated"; status?: "blocked" | "check_failed" | "review_failed"; summary?: string };
 
 async function runReviewLoop(
@@ -1109,11 +1145,7 @@ async function runReviewLoop(
 ): Promise<ReviewLoopOutcome> {
   const checkCommand = selectedCheckCommand(deps);
   const verification = deps.verification;
-  const reviewExecutor: Executor = verification ? {
-    ...ctx.executor,
-    run: (command, options = {}) => verification.run(command, options,
-      boundedOptions => ctx.executor.run(command, boundedOptions)),
-  } : ctx.executor;
+  let checked = ctx.checked;
   let round = 0;
   let previousFindings: readonly { title: string; detail: string; bugClass: string }[] = [];
   let lastRunLog = ctx.primaryRunLog;
@@ -1122,10 +1154,15 @@ async function runReviewLoop(
     ctx.budget.throwIfExpired();
     round++;
     await ctx.assertCheckedArtifact?.();
-    const commit = await ctx.capture();
+    const { commit, executor } = checked.candidate;
+    const reviewExecutor: Executor = verification ? {
+      ...executor,
+      run: (command, options = {}) => verification.run(command, options,
+        boundedOptions => executor.run(command, boundedOptions)),
+    } : executor;
     const diff = await getDiff(ctx.bareDir, ctx.baseRef, commit, ctx.budget);
     const grepFn = async (pattern: string, glob?: string) =>
-      ctx.executor.grep(pattern, glob);
+      executor.grep(pattern, glob);
     const untested = await findUntestedExports({ diff, grep: grepFn });
     const unwired = await findUnwiredIdentifiers({ diff, grep: grepFn });
     const precheck = [...untested, ...unwired];
@@ -1149,7 +1186,7 @@ async function runReviewLoop(
       ...(ctx.getHostCheck ? { hostCheck: ctx.getHostCheck() } : {}),
       precheckFindings: precheck,
       previousFindings,
-      worktreePath: ctx.worktreePath,
+      worktreePath: executor.workspaceRoot,
       iterationCap: deps.review.iterationCap,
       timeoutMs: deps.review.timeoutMs,
       deadlineMs: ctx.budget.deadlineMs,
@@ -1179,7 +1216,7 @@ async function runReviewLoop(
         ...(ctx.getHostCheck ? { hostCheck: ctx.getHostCheck() } : {}),
         precheckFindings: precheck,
         previousFindings,
-        worktreePath: ctx.worktreePath,
+        worktreePath: executor.workspaceRoot,
         iterationCap: deps.review.iterationCap,
         timeoutMs: deps.review.timeoutMs,
         deadlineMs: ctx.budget.deadlineMs,
@@ -1233,7 +1270,7 @@ async function runReviewLoop(
       const report = outcome.review.verificationReport.trim();
       return {
         kind: "approved",
-        commit,
+        checked,
         verificationReport:
           report.length > 0
             ? outcome.review.verificationReport
@@ -1311,14 +1348,14 @@ async function runReviewLoop(
       detail: f.detail,
       bugClass: f.bugClass,
     }));
-    const checkOk = await ensurePostFinishCheckPasses(deps, args, {
+    const next = await ensurePostFinishCheckPasses(deps, args, {
       executor: ctx.executor,
       system: primarySystem,
       budget: ctx.budget,
-      ...(ctx.beforeRequiredCheck ? { beforeRequiredCheck: ctx.beforeRequiredCheck } : {}),
-      ...(ctx.observeRequiredCheck ? { observeRequiredCheck: ctx.observeRequiredCheck } : {}),
+      checkWork: ctx.checkWork,
     });
-    if (checkOk !== "passed") return { kind: "escalated", status: checkOk };
+    if (typeof next === "string") return { kind: "escalated", status: next };
+    checked = next;
   }
   return { kind: "escalated" };
 }
