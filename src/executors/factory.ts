@@ -1,4 +1,5 @@
-import { DockerExecutor } from "./docker.ts";
+import type { DeadlineOptions } from "../deadline.ts";
+import { DockerExecutor, removeWorkspaceContainers } from "./docker.ts";
 import type { Executor } from "./index.ts";
 import { LocalExecutor } from "./local.ts";
 import type { ExecutorCleanupGuard } from "./cleanup-guard.ts";
@@ -27,6 +28,11 @@ export function executorMode(): "local" | "docker" {
     throw new Error(`GARY_EXECUTOR must be local or docker, got ${mode}`);
   }
   return mode;
+}
+
+/** Call before creating a workspace, so nothing from an earlier run can still write to it. */
+export async function releaseWorkspace(workspaceRoot: string, opts: DeadlineOptions = {}): Promise<void> {
+  if (executorMode() === "docker") await removeWorkspaceContainers(workspaceRoot, opts);
 }
 
 export function createWorkspaceExecutor(

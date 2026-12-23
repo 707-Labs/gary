@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CloudflareClient } from "../adapters/cloudflare.ts";
 import type { CheckRunDetail, GitHubClient } from "../adapters/github.ts";
@@ -6,8 +5,10 @@ import type { GLMClient } from "../adapters/glm.ts";
 import type { AssignedIssue, LinearAdapter } from "../adapters/linear.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { composeSystemPrompt } from "../agent/prompts.ts";
-import { createWorkspaceExecutor } from "../executors/factory.ts";
+import { ExecutorCleanupGuard } from "../executors/cleanup-guard.ts";
+import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
+  captureCommit,
   createWorktree,
   ensureBareClone,
   hasCommitsAhead,
@@ -101,34 +102,30 @@ export async function runCiFailureHandler(
     return { status: "no_changes", attempts: attemptsSoFar, summary: null };
   }
 
-  // Re-create worktree if missing (process restart, machine reboot, etc.)
+  // Always start over from the PR branch on GitHub. An existing workspace is
+  // whatever the last agent run left behind.
   const worktreePath = resolve(deps.workspacesDir, args.issue.identifier);
   const viewer = await deps.github.getViewer();
   const authorEmail = `${viewer.login}@users.noreply.github.com`;
+  const bareDir = await ensureBareClone({
+    owner,
+    repo: name,
+    reposDir: deps.reposDir,
+    freshTokenUrl: await deps.github.cloneUrl(owner, name),
+  });
+  await releaseWorkspace(worktreePath);
+  await createWorktree({
+    bareDir,
+    worktreePath,
+    branch: args.branch,
+    baseBranch: args.branch, // start from the existing branch tip
+    authorName: viewer.login,
+    authorEmail,
+  });
+  const startCommit = await captureCommit({ bareDir, worktreePath, branch: args.branch });
 
-  if (!existsSync(worktreePath)) {
-    log.info("worktree missing, recreating from bare clone", {
-      worktreePath,
-      branch: args.branch,
-    });
-    const freshUrl = await deps.github.cloneUrl(owner, name);
-    const bareDir = await ensureBareClone({
-      owner,
-      repo: name,
-      reposDir: deps.reposDir,
-      freshTokenUrl: freshUrl,
-    });
-    await createWorktree({
-      bareDir,
-      worktreePath,
-      branch: args.branch,
-      baseBranch: args.branch, // start from the existing branch tip
-      authorName: viewer.login,
-      authorEmail,
-    });
-  }
-
-  const executor = createWorkspaceExecutor(worktreePath);
+  const cleanupGuard = new ExecutorCleanupGuard();
+  const executor = createWorkspaceExecutor(worktreePath, { cleanupGuard });
   const system = composeSystemPrompt({ taskInstructions: CI_FIX_TASK_INSTRUCTIONS });
   const projectSection = formatProjectContext(
     loadProjectContext(worktreePath),
@@ -158,19 +155,21 @@ export async function runCiFailureHandler(
     ...(deps.cloudflare ? { cloudflare: deps.cloudflare } : {}),
   });
 
+  // The loop reports a failed command to the model and carries on; the host must
+  // not touch a workspace whose container may still be running.
+  cleanupGuard.assertSafe();
   log.info("ci fix agent loop done", {
     issue: args.issue.identifier,
     status: loopResult.status,
     iterations: loopResult.iterations,
   });
 
-  const baseRef = BASE_BRANCH;
-  const hasNewCommits = await hasCommitsAhead(worktreePath, baseRef);
-  // We need to check whether the LATEST commit is past args.headSha — but
-  // `hasCommitsAhead` against base only tells us there are PR commits at
-  // all (which there will be even if the agent did nothing). Better: check
-  // whether HEAD moved past the failing SHA.
-  const movedPast = await headIsPast(worktreePath, args.headSha);
+  const commit = await captureCommit({ bareDir, worktreePath, branch: args.branch });
+  const hasNewCommits = await hasCommitsAhead(bareDir, BASE_BRANCH, commit);
+  // `hasCommitsAhead` against base only tells us there are PR commits at all
+  // (which there will be even if the agent did nothing), so also check whether
+  // HEAD moved during this run.
+  const movedPast = commit !== startCommit;
 
   if (loopResult.status !== "finished" || !movedPast) {
     if (!movedPast) {
@@ -194,9 +193,10 @@ export async function runCiFailureHandler(
   const freshUrl = await deps.github.cloneUrl(owner, name);
   deps.assertCanPublish?.();
   await pushBranch({
-    worktreePath,
+    bareDir,
     freshTokenUrl: freshUrl,
     branch: args.branch,
+    sourceCommit: commit,
   });
 
   return {
@@ -246,20 +246,6 @@ function indent(s: string, spaces: number): string {
     .split("\n")
     .map((l) => pad + l)
     .join("\n");
-}
-
-async function headIsPast(
-  worktreePath: string,
-  failingSha: string,
-): Promise<boolean> {
-  // We use a simple heuristic: HEAD commit is different from the failing SHA.
-  // (Could be more rigorous with `git merge-base --is-ancestor`, but the
-  // failing SHA should always be an ancestor of any new commit on the branch.)
-  const { gitRun } = await import("../git.ts");
-  const r = await gitRun(["rev-parse", "HEAD"], { cwd: worktreePath });
-  if (r.exitCode !== 0) return false;
-  const head = r.stdout.trim();
-  return head !== failingSha;
 }
 
 async function escalate(

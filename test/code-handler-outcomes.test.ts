@@ -44,6 +44,7 @@ const REBASED_HEAD = 'b'.repeat(40);
 function capturePublication() {
   const receipts: Readonly<CodePublicationReceipt>[] = [];
   const head = restoreAfter(spyOn(git, 'getHeadSha')).mockResolvedValue(RECEIPT_HEAD);
+  f.capture.mockResolvedValue(RECEIPT_HEAD);
   f.pr.headSha = RECEIPT_HEAD;
   f.deps.runAdmittedAgentLoop = async () => loopResult('finished');
   f.deps.onPublicationReceipt = receipt => {
@@ -59,6 +60,7 @@ function strictPublication() {
   f.deps.strictPublicationArtifact=true;
   const artifact={headSha:RECEIPT_HEAD,baseSha:'c'.repeat(40),treeSha:'d'.repeat(40),branchSha:RECEIPT_HEAD,dirty:false};
   c.head.mockImplementation(async()=>artifact.headSha);
+  f.capture.mockImplementation(async()=>artifact.headSha);
   f.gitCommand.mockImplementation(async args=>({stdout:args[0]==='rev-parse'
     ? [artifact.headSha,artifact.treeSha,artifact.baseSha,artifact.branchSha].join('\n')+'\n'
     : artifact.dirty?'?? unexpected.txt\n':'',stderr:'',exitCode:0}));
@@ -75,7 +77,7 @@ describe('CODE strict canary publication artifact',()=>{
     expect(f.run).toHaveBeenCalledTimes(1);expect(f.run.mock.calls[0]?.[0]).toBe('bun run check');
     expect(f.review).toHaveBeenCalledTimes(1);expect(f.complete).toHaveBeenCalledTimes(2);
     expect(f.push).toHaveBeenCalledTimes(1);expect(f.openPr).toHaveBeenCalledTimes(1);
-    expect(f.gitCommand.mock.calls.some(([args])=>args.join(' ')==='status --porcelain=v1 --untracked-files=all')).toBe(true);
+    expect(f.gitCommand.mock.calls.some(([args])=>args.join(' ')==='status --porcelain=v1 --untracked-files=all --ignore-submodules=dirty')).toBe(true);
   });
 
   for(const field of ['headSha','baseSha','treeSha','dirty'] as const) it('rejects '+field+' mutation during the full check before review',async()=>{
@@ -184,7 +186,7 @@ describe('CODE trusted publication receipts', () => {
       publication: { beforePush: { headSha: RECEIPT_HEAD, worktreeClean: true }, afterPush: { headSha: RECEIPT_HEAD, worktreeClean: true }, remoteHeadSha: RECEIPT_HEAD },
       postRebaseCheck: 'not_run' });
     expect(c.head).toHaveBeenCalledTimes(4);
-    expect(f.gitCommand.mock.calls.every(([args]) => args.join(' ') === 'status --porcelain=v1 --untracked-files=normal')).toBe(true);
+    expect(f.gitCommand.mock.calls.every(([args]) => args.join(' ') === 'status --porcelain=v1 --untracked-files=normal --ignore-submodules=dirty')).toBe(true);
   });
 
   it('adds no Git observation calls when the receipt callback is omitted', async () => {
@@ -322,11 +324,13 @@ function makeFixture() {
   restoreAfter(spyOn(skills, "loadSkillIndex")).mockReturnValue([]);
   const clone = restoreAfter(spyOn(git, "ensureBareClone")).mockResolvedValue("/offline/repos/fixture.git");
   const worktree = restoreAfter(spyOn(git, "createWorktree")).mockResolvedValue(undefined);
+  const capture = restoreAfter(spyOn(git, "captureCommit")).mockResolvedValue("abc123");
   const hasCommits = restoreAfter(spyOn(git, "hasCommitsAhead")).mockResolvedValue(true);
   const diff = restoreAfter(spyOn(git, "getDiff")).mockResolvedValue("diff --git a/README.md b/README.md\n+fixture change\n");
   const commitLog = restoreAfter(spyOn(git, "getCommitLog")).mockResolvedValue("abc123 fixture change");
   const gitCommand = restoreAfter(spyOn(git, "gitMust")).mockResolvedValue({ stdout: "", stderr: "", exitCode: 0 });
   const rebase = restoreAfter(spyOn(git, "rebaseOntoFreshBase")).mockResolvedValue({ kind: "no_op", sha: "abc123" });
+  const squash = restoreAfter(spyOn(git, "squashReviewed")).mockImplementation(async ({ commit }) => commit);
   const push = restoreAfter(spyOn(git, "pushBranch")).mockResolvedValue(undefined);
   const remoteBase = restoreAfter(spyOn(git, "assertRemoteBase")).mockResolvedValue(undefined);
   const primary = restoreAfter(spyOn(agent, "runAgentLoop")).mockResolvedValue(loopResult("finished"));
@@ -347,7 +351,7 @@ function makeFixture() {
   };
   return {
     db, deps, run, hasCommits, primary, review, complete, push, openPr, rebase, postComment, pr, gitCommand, factory,
-    clone, worktree, diff, commitLog, remoteBase,
+    clone, worktree, capture, squash, diff, commitLog, remoteBase,
     expire() { now += 1001; },
     invoke: (options: Pick<CodeHandlerArgs, "draftPr"> = {}) => runCodeHandler(deps, { issue, comments: [], repo: "fixture/repo", scope: "S", ...options }),
   };
@@ -926,6 +930,28 @@ describe('CODE host-selected stacked base', () => {
     expect(c.receipts[0]?.publication.remoteBase).toEqual(base);
     expect(c.receipts[0]?.exactArtifact?.baseSha).toBe(base.commit);
     expect(f.push.mock.calls[0]?.[0].sourceCommit).toBe(RECEIPT_HEAD);
+    expect(f.squash).not.toHaveBeenCalled(); // The canary publishes the checked commit itself.
+  });
+
+  it('clears leftover containers before replacing the workspace, and stops if it cannot', async () => {
+    const release = restoreAfter(spyOn(executorFactory, 'releaseWorkspace')).mockRejectedValue(new Error('workspace_container_cleanup_failed'));
+    await expect(f.invoke()).rejects.toThrow('workspace_container_cleanup_failed');
+    expect(f.worktree).not.toHaveBeenCalled(); expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  for (const recheck of ['none', 'passes', 'fails'] as const) it(`pushes the commit that was reviewed, whatever the workspace holds later (rebase recheck ${recheck})`, async () => {
+    const reviewed = 'c'.repeat(40), later = 'd'.repeat(40), single = 'e'.repeat(40);
+    f.squash.mockResolvedValue(single);
+    f.capture.mockResolvedValueOnce('b'.repeat(40)).mockResolvedValueOnce(reviewed).mockResolvedValue(later);
+    if (recheck !== 'none') f.rebase.mockResolvedValue({ kind: 'clean', preRebaseSha: single, postRebaseSha: REBASED_HEAD });
+    if (recheck === 'fails') f.run.mockImplementation(async () => checkResult(f.rebase.mock.calls.length ? 1 : 0));
+    expect((await f.invoke()).status).toBe('pr_opened');
+    const published = recheck === 'passes' ? REBASED_HEAD : single;
+    expect(f.squash.mock.calls.map(([args]) => [args.base, args.commit])).toEqual([['main', reviewed]]);
+    expect(f.diff.mock.calls.map(call => call[2])).toEqual([reviewed, published]);
+    expect(f.rebase.mock.calls[0]?.[0].commit).toBe(single);
+    if (recheck === 'fails') expect(f.gitCommand.mock.calls.map(call => call[0])).toContainEqual(['reset', '--hard', reviewed]);
+    expect(f.push.mock.calls[0]?.[0].sourceCommit).toBe(published);
   });
 
   it('keeps all legacy base choices on main when the host does not select a base', async () => {

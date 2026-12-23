@@ -59,7 +59,7 @@ if (args[0] === 'ls-remote' && result.status === 0) {
 }
 process.stdout.write(result.stdout); process.stderr.write(result.stderr); process.exit(result.status ?? 1);
 `, { mode: 0o755 });
-  const args = { worktreePath: local, freshTokenUrl: remote, branch: BRANCH,
+  const args = { bareDir: local, freshTokenUrl: remote, branch: BRANCH,
     env: { ...env, PATH: `${bin}:${process.env.PATH ?? ''}`, GARY_PUSH_REAL_GIT: realGit,
       GARY_PUSH_CALLS: callsPath, GARY_PUSH_BRANCH: BRANCH, GARY_PUSH_REMOTE: remote },
     deadlineMs: Date.now() + 15_000 };
@@ -92,7 +92,7 @@ test('immutable source still rejects a changed remote branch through the explici
 
 test('malformed source commits reject before every Git command', async () => {
   const f = await fixture();
-  const invalid: unknown[] = ['', 'HEAD', 'a'.repeat(39), 'a'.repeat(41), 'g'.repeat(40), ` ${f.approved}`,
+  const invalid: unknown[] = [undefined, '', 'HEAD', 'a'.repeat(39), 'a'.repeat(41), 'g'.repeat(40), ` ${f.approved}`,
     `${f.approved}\n`, `${f.approved}^`, `${f.approved}:refs/heads/other`, '--all', null, 7, [f.approved]];
   for (const sourceCommit of invalid) {
     const args = { ...f.args, sourceCommit } as unknown as Parameters<typeof pushBranch>[0];
@@ -100,17 +100,6 @@ test('malformed source commits reject before every Git command', async () => {
     expect(f.calls()).toEqual([]);
   }
   expect(await f.remoteHead()).toBe(f.base);
-});
-
-test('omitting sourceCommit retains the legacy branch refspec and current branch tip', async () => {
-  const f = await fixture();
-  const args = { ...f.args, env: { ...f.args.env, GARY_PUSH_MOVE_LOCAL: f.moved } };
-  await pushBranch(args);
-  expect(await f.remoteHead()).toBe(f.moved);
-  expect(f.calls()).toEqual([
-    ['ls-remote', f.remote, `refs/heads/${BRANCH}`],
-    ['push', f.remote, `${BRANCH}:${BRANCH}`, `--force-with-lease=${BRANCH}:${f.base}`],
-  ]);
 });
 
 test('immutable source creates a previously absent branch using an empty explicit lease', async () => {

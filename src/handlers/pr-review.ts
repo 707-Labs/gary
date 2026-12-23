@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CloudflareClient } from "../adapters/cloudflare.ts";
 import type {
@@ -10,8 +9,10 @@ import type { GLMClient } from "../adapters/glm.ts";
 import type { AssignedIssue, LinearAdapter } from "../adapters/linear.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { composeSystemPrompt } from "../agent/prompts.ts";
-import { createWorkspaceExecutor } from "../executors/factory.ts";
+import { ExecutorCleanupGuard } from "../executors/cleanup-guard.ts";
+import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
+  captureCommit,
   createWorktree,
   ensureBareClone,
   pushBranch,
@@ -110,34 +111,29 @@ export async function runPrReviewHandler(
     return { status: "skipped", pendingCommentCount: 0, summary: null };
   }
 
-  // Recreate worktree if missing.
+  // Always start over from the PR branch on GitHub. An existing workspace is
+  // whatever the last agent run left behind.
   const worktreePath = resolve(deps.workspacesDir, args.issue.identifier);
   const authorEmail = `${garyLogin}@users.noreply.github.com`;
-  if (!existsSync(worktreePath)) {
-    log.info("worktree missing for pr-review; recreating", {
-      worktreePath,
-      branch: args.branch,
-    });
-    const freshUrl = await deps.github.cloneUrl(owner, name);
-    const bareDir = await ensureBareClone({
-      owner,
-      repo: name,
-      reposDir: deps.reposDir,
-      freshTokenUrl: freshUrl,
-    });
-    await createWorktree({
-      bareDir,
-      worktreePath,
-      branch: args.branch,
-      baseBranch: args.branch,
-      authorName: garyLogin,
-      authorEmail,
-    });
-  }
+  const bareDir = await ensureBareClone({
+    owner,
+    repo: name,
+    reposDir: deps.reposDir,
+    freshTokenUrl: await deps.github.cloneUrl(owner, name),
+  });
+  await releaseWorkspace(worktreePath);
+  await createWorktree({
+    bareDir,
+    worktreePath,
+    branch: args.branch,
+    baseBranch: args.branch,
+    authorName: garyLogin,
+    authorEmail,
+  });
+  const headBefore = await captureCommit({ bareDir, worktreePath, branch: args.branch });
 
-  const headBefore = await readHead(worktreePath);
-
-  const executor = createWorkspaceExecutor(worktreePath);
+  const cleanupGuard = new ExecutorCleanupGuard();
+  const executor = createWorkspaceExecutor(worktreePath, { cleanupGuard });
   const system = composeSystemPrompt({ taskInstructions: PR_REVIEW_TASK_INSTRUCTIONS });
   const projectSection = formatProjectContext(
     loadProjectContext(worktreePath),
@@ -176,6 +172,9 @@ export async function runPrReviewHandler(
     ...(deps.cloudflare ? { cloudflare: deps.cloudflare } : {}),
   });
 
+  // The loop reports a failed command to the model and carries on; the host must
+  // not touch a workspace whose container may still be running.
+  cleanupGuard.assertSafe();
   log.info("pr-review agent loop done", {
     issue: args.issue.identifier,
     pr: args.prNumber,
@@ -193,16 +192,17 @@ export async function runPrReviewHandler(
     );
   }
 
-  const headAfter = await readHead(worktreePath);
-  const pushed = headBefore !== null && headAfter !== null && headAfter !== headBefore;
+  const headAfter = await captureCommit({ bareDir, worktreePath, branch: args.branch });
+  const pushed = headAfter !== headBefore;
 
   if (pushed) {
     const freshUrl = await deps.github.cloneUrl(owner, name);
     deps.assertCanPublish?.();
     await pushBranch({
-      worktreePath,
+      bareDir,
       freshTokenUrl: freshUrl,
       branch: args.branch,
+      sourceCommit: headAfter,
     });
   }
 
@@ -275,11 +275,4 @@ function indent(s: string, spaces: number): string {
 
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max)}\n... (truncated)`;
-}
-
-async function readHead(worktreePath: string): Promise<string | null> {
-  const { gitRun } = await import("../git.ts");
-  const r = await gitRun(["rev-parse", "HEAD"], { cwd: worktreePath });
-  if (r.exitCode !== 0) return null;
-  return r.stdout.trim();
 }

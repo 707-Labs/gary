@@ -215,7 +215,7 @@ If Gary has attempted `MAX_ATTEMPTS_PER_TICKET` actions (default: 5) on the same
 
 1. **Create worktree**
    - Clone Ertai fresh (or fast-forward an existing bare clone) into `~/.gary/workspaces/<ticket-id>/`
-   - Use `git worktree add` from a bare clone at `~/.gary/repos/ertai.git` to avoid re-downloading history each time
+   - Copy history from the host-only bare clone in `~/.gary/repos/host-only/` to avoid re-downloading it each time
    - Create branch `gary/<ticket-id>-<slug>` off `main`
 2. **Run agent loop** (see §10)
 3. **Post-loop:**
@@ -312,10 +312,10 @@ Abstract both behind `GitHubClient` interface with methods: `cloneRepo`, `openPR
 
 ### Repo management
 
-- Bare clone cached at `~/.gary/repos/<repo-name>.git`
-- On each ticket, `git worktree add ~/.gary/workspaces/<ticket-id> -b gary/<ticket-id>-<slug>`
+- Bare clone cached at `~/.gary/repos/host-only/<repo-name>.git`, never mounted in a container
+- On each run, a standalone clone of it at `~/.gary/workspaces/<ticket-id>` (see `src/host-git.ts` for why it is separate)
 - After PR is open, worktree stays in place until ticket terminates
-- On ticket terminate: `git worktree remove`, leave the bare clone alone
+- On ticket terminate: delete the workspace, leave the bare clone alone
 - Garbage collection: any worktree older than 7 days with no associated open ticket gets cleaned up at startup
 
 ### PR opening

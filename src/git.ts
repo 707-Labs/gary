@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
+import { hostGitEnv, registerWorkspace, secureWorkspace } from "./host-git.ts";
 import { redactGitHubTokens } from "./redact.ts";
 import { createDeadline, throwIfExpired, type DeadlineOptions } from "./deadline.ts";
 
@@ -75,6 +75,9 @@ export interface GitRunOptions extends DeadlineOptions {
  * Run git with explicit argv (no shell). Token URLs may appear in argv but
  * not in shell-interpolated strings, so we don't risk shell injection from
  * voice-generated input.
+ *
+ * Every command ignores hooks and the operator's Git config. In a ticket
+ * workspace it also ignores the config found there; see host-git.ts.
  */
 export async function gitRun(
   args: readonly string[],
@@ -83,15 +86,16 @@ export async function gitRun(
   const deadline = createDeadline(opts);
   try {
     deadline.throwIfExpired();
+    const env = { ...process.env, ...opts.env, ...hostGitEnv(opts.cwd) };
     return await new Promise<GitResult>((resolve, reject) => {
       const child = spawn("git", [...args], {
         cwd: opts.cwd,
-        env: opts.env ? { ...process.env, ...opts.env } : process.env,
+        env,
         // Git may start ssh, credential helpers, or hooks. A separate process
         // group lets cancellation terminate those children along with git.
         detached: process.platform !== "win32",
       });
-      let stdout = "";
+      const stdout: Buffer[] = [];
       let stderr = "";
       let aborted = false;
       let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -112,7 +116,7 @@ export async function gitRun(
       deadline.signal.addEventListener("abort", onAbort, { once: true });
       if (deadline.signal.aborted) onAbort();
       child.stdout.on("data", (d) => {
-        stdout += d.toString();
+        stdout.push(d);
       });
       child.stderr.on("data", (d) => {
         stderr += d.toString();
@@ -126,7 +130,8 @@ export async function gitRun(
           kill("SIGKILL");
           reject(deadline.signal.reason);
         } else {
-          resolve({ stdout, stderr, exitCode: code ?? -1 });
+          // Decoded once: a character can be split across chunks.
+          resolve({ stdout: Buffer.concat(stdout).toString(), stderr, exitCode: code ?? -1 });
         }
       });
       child.on("error", (err) => {
@@ -184,12 +189,12 @@ async function verifyLocalBase(base: PinnedGitBase, cwd: string, opts: DeadlineO
 export async function assertRemoteBase(args: {
   base: PinnedGitBase;
   freshTokenUrl: string;
-  worktreePath: string;
+  bareDir: string;
 } & DeadlineOptions): Promise<void> {
   validatePinnedGitBase(args.base);
   const ref = `refs/heads/${args.base.branch}`;
   const result = await gitMust(["ls-remote", "--exit-code", "--heads", args.freshTokenUrl, ref], {
-    ...args, cwd: args.worktreePath,
+    ...args, cwd: args.bareDir,
   });
   if (result.stdout.trim() !== `${args.base.commit}\t${ref}`) throw new Error("pinned_remote_base_changed");
 }
@@ -198,39 +203,43 @@ export interface EnsureBareCloneArgs extends DeadlineOptions {
   owner: string;
   repo: string;
   reposDir: string;
-  /** Explicit trial base; omitted preserves the legacy main refresh. */
+  /** Explicit trial base; omitted refreshes every branch. */
   base?: PinnedGitBase;
   /**
-   * Clone URL with a fresh installation token embedded. Used for the initial
-   * clone and for subsequent fetches; we don't persist it in the bare repo's
-   * remote config since installation tokens expire.
+   * Clone URL with a fresh installation token embedded. Only ever passed as an
+   * argument, never written to the repository's config.
    */
   freshTokenUrl: string;
 }
 
 /**
- * Path to a bare clone for `<owner>/<repo>` under `reposDir`. Creates it on
- * first call; otherwise fetches the latest refs using the fresh token URL.
+ * Path to the host's own bare clone for `<owner>/<repo>` under `reposDir`.
+ * Creates it on first call; otherwise fetches the latest refs using the fresh
+ * token URL. No container may ever mount it (see host-git.ts). It lives in its
+ * own directory because clones directly under `reposDir` used to be mounted.
  */
 export async function ensureBareClone(args: EnsureBareCloneArgs): Promise<string> {
   throwIfExpired(args);
   if (args.base) validatePinnedGitBase(args.base);
-  await mkdir(args.reposDir, { recursive: true });
-  const bareDir = `${args.reposDir}/${args.repo}.git`;
+  const hostDir = `${args.reposDir}/host-only`;
+  await mkdir(hostDir, { recursive: true });
+  const bareDir = `${hostDir}/${args.repo}.git`;
   const cleanUrl = `https://github.com/${args.owner}/${args.repo}.git`;
 
   return await withBareLock(bareDir, async () => {
-    if (!existsSync(bareDir)) {
-      await gitMust(["clone", "--bare", args.freshTokenUrl, bareDir], args);
-      await gitMust(["remote", "set-url", "origin", cleanUrl], { ...args, cwd: bareDir });
-    } else if (!args.base) {
-      // Refresh only main: wildcard fetches collide with active worktree branches.
-      await gitMust(["fetch", args.freshTokenUrl, "+refs/heads/main:refs/heads/main"], { ...args, cwd: bareDir });
+    // Not `git clone`: it writes the token URL to the config, where a crash
+    // before the cleanup would leave it. Both steps are safe to repeat.
+    await gitMust(["-c", "init.defaultBranch=main", "init", "--quiet", "--bare", "--template=", bareDir], args);
+    await gitMust(["config", "remote.origin.url", cleanUrl], { ...args, cwd: bareDir });
+    const isNew = (await gitMust(["for-each-ref", "--count=1", "refs/heads"], { ...args, cwd: bareDir })).stdout === "";
+    if (isNew || !args.base) {
+      // Every branch: a CI or review follow-up starts from the PR branch on GitHub.
+      await gitMust(["fetch", "--no-write-fetch-head", "--no-tags", "--prune", args.freshTokenUrl, "+refs/heads/*:refs/heads/*"], { ...args, cwd: bareDir });
     }
     if (args.base) {
       // Fetch even after a new clone. Missing/deleted selected refs must not use a stale local copy.
       const ref = `refs/heads/${args.base.branch}`;
-      await gitMust(["fetch", args.freshTokenUrl, `+${ref}:${ref}`], { ...args, cwd: bareDir });
+      await gitMust(["fetch", "--no-write-fetch-head", args.freshTokenUrl, `+${ref}:${ref}`], { ...args, cwd: bareDir });
       await verifyLocalBase(args.base, bareDir, args);
     }
     return bareDir;
@@ -248,9 +257,9 @@ export interface CreateWorktreeArgs extends DeadlineOptions {
 }
 
 /**
- * Create a worktree off `baseBranch` with a new branch, scrubbing any prior
- * worktree at the same path. Configures git user.name / user.email for the
- * worktree so commits are attributed to Gary.
+ * Create the ticket workspace: a standalone clone of `baseBranch` on a new
+ * branch, scrubbing whatever is at that path. It shares nothing with the host
+ * clone, so what the executor container does to it stays in this ticket.
  */
 export async function createWorktree(args: CreateWorktreeArgs): Promise<void> {
   const base = args.expectedBaseCommit === undefined ? undefined : { branch: args.baseBranch, commit: args.expectedBaseCommit };
@@ -258,52 +267,105 @@ export async function createWorktree(args: CreateWorktreeArgs): Promise<void> {
     validatePinnedGitBase(base);
     if (base.branch === args.branch) throw new Error("pinned_git_base_is_work_branch");
   }
-  // Lock the bare repo for the duration: `worktree add` mutates the bare
-  // repo's worktree metadata and refs. `worktree remove` does the same.
-  // Per-worktree config (user.name/user.email) is local to the worktree
-  // path so we leave it outside the lock.
   await withBareLock(args.bareDir, async () => {
     if (base) await verifyLocalBase(base, args.bareDir, args);
-    if (existsSync(args.worktreePath)) {
-      // Best-effort cleanup of any prior worktree state.
-      await gitRun(["worktree", "remove", "--force", args.worktreePath], {
-        ...args,
-        cwd: args.bareDir,
-      });
-      throwIfExpired(args);
-      await rm(args.worktreePath, { recursive: true, force: true });
-    }
-    throwIfExpired(args);
-    await mkdir(dirname(args.worktreePath), { recursive: true });
-    await gitMust(
-      [
-        "worktree",
-        "add",
-        "-B",
-        args.branch,
-        args.worktreePath,
-        base?.commit ?? args.baseBranch,
-      ],
-      { ...args, cwd: args.bareDir },
-    );
+    // Used when the host rebases.
+    await gitMust(["config", "user.name", args.authorName], { ...args, cwd: args.bareDir });
+    await gitMust(["config", "user.email", args.authorEmail], { ...args, cwd: args.bareDir });
   }, args);
-  await gitMust(["config", "user.name", args.authorName], {
-    ...args,
-    cwd: args.worktreePath,
-  });
-  await gitMust(["config", "user.email", args.authorEmail], {
-    ...args,
-    cwd: args.worktreePath,
-  });
-  await gitMust(["config", "commit.gpgsign", "false"], {
-    ...args,
-    cwd: args.worktreePath,
-  });
+  const originUrl = (await gitMust(["config", "--get", "remote.origin.url"], { ...args, cwd: args.bareDir })).stdout.trim();
+  // The agent compares against main even when the workspace starts elsewhere.
+  const hasMain = (await gitRun(["show-ref", "--verify", "--quiet", "refs/heads/main"], { ...args, cwd: args.bareDir })).exitCode === 0;
+  const branches = [...new Set([args.baseBranch, ...(hasMain ? ["main"] : [])])];
+  throwIfExpired(args);
+  await removeTree(args.worktreePath);
+  await mkdir(dirname(args.worktreePath), { recursive: true });
+  await gitMust(["init", "--quiet", "--template=", args.worktreePath], args);
+  registerWorkspace(args.worktreePath, { originUrl, authorName: args.authorName, authorEmail: args.authorEmail });
+  const inWorkspace = { ...args, cwd: args.worktreePath };
+  await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, ...branches.map(name => `+refs/heads/${name}:refs/heads/${name}`)], inWorkspace);
+  await gitMust(["checkout", "--quiet", "-B", args.branch, base?.commit ?? `refs/heads/${args.baseBranch}`], inWorkspace);
+}
+
+/** Delete a workspace, including directories its container made unreadable. */
+async function removeTree(path: string): Promise<void> {
+  const remove = () => rm(path, { recursive: true, force: true });
+  const unlock = async (directory: string): Promise<void> => {
+    await chmod(directory, 0o700);
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) await unlock(`${directory}/${entry.name}`);
+    }
+  };
+  try { await remove(); } catch (err) {
+    if (!["EACCES", "EPERM"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+    await unlock(path);
+    await remove();
+  }
+}
+
+/**
+ * Between the two repositories on this machine. `--update-head-ok` because the
+ * target may be checked out. By default a fetch also runs in nested
+ * repositories, whose config the container controls and nothing here replaces.
+ * Without `--strict` the serving side guesses at the path it is given: a file
+ * at .git/.git, or a link at .git.git, would make it serve another repository.
+ */
+const LOCAL_FETCH = ["--quiet", "--no-tags", "--no-write-fetch-head", "--update-head-ok", "--no-recurse-submodules",
+  "--upload-pack=git upload-pack --strict"] as const;
+
+/**
+ * Copy the workspace's HEAD into the host clone and return its commit id. This
+ * is the only way commits leave a workspace: Git recomputes every object id and
+ * rejects a history with missing objects. Whatever the workspace says or does
+ * afterwards, the returned id keeps meaning the same change, so use it for
+ * review and push alike.
+ */
+export async function captureCommit(args: {
+  bareDir: string;
+  worktreePath: string;
+  branch: string;
+} & DeadlineOptions): Promise<string> {
+  const ref = `refs/gary/captured/${args.branch}`;
+  return await withBareLock(args.bareDir, async () => {
+    const source = secureWorkspace(args.worktreePath);
+    // A fetch can skip the update and still succeed, so an old capture must not be there to find.
+    await gitMust(["update-ref", "-d", ref], { ...args, cwd: args.bareDir });
+    await gitMust(["fetch", ...LOCAL_FETCH, source, `+HEAD:${ref}`], { ...args, cwd: args.bareDir });
+    return (await gitMust(["rev-parse", "--verify", `${ref}^{commit}`], { ...args, cwd: args.bareDir })).stdout.trim();
+  }, args);
+}
+
+/**
+ * The reviewed change as one commit on the commit its diff starts from. Publish
+ * this instead of `commit`, because a history can hold more than its diff shows:
+ * a merge that hides a side branch, or a revert of something `base` already has.
+ * Such content comes back when anyone rebases or merges the branch.
+ */
+export async function squashReviewed(args: {
+  bareDir: string;
+  /** What the reviewed diff was taken against. */
+  base: string;
+  commit: string;
+} & DeadlineOptions): Promise<string> {
+  const { base, commit } = args;
+  const inHost = { ...args, cwd: args.bareDir };
+  const start = (await gitMust(["merge-base", baseRevision(base), commit], inHost)).stdout.trim();
+  const parents = (await gitMust(["rev-list", "--parents", "--max-count=1", commit], inHost)).stdout.trim().split(" ").slice(1);
+  if (parents.length === 1 && parents[0] === start) return commit;
+  const [title, ...rest] = (await gitMust(["log", "--reverse", "--format=%s", `${start}..${commit}`], inHost)).stdout.trim().split("\n");
+  return await commitTree(inHost, `${commit}^{tree}`, start, [title, rest.map(subject => `* ${subject}`).join("\n")].filter(Boolean).join("\n\n"));
+}
+
+async function commitTree(inHost: GitRunOptions, tree: string, parent: string, message: string): Promise<string> {
+  return (await gitMust(["commit-tree", tree, "-p", parent, "-m", message], inHost)).stdout.trim();
 }
 
 export interface RebaseOntoBaseArgs extends DeadlineOptions {
   bareDir: string;
   worktreePath: string;
+  branch: string;
+  /** Commit to rebase, without its ancestors. See squashReviewed. */
+  commit: string;
   freshTokenUrl: string;
   baseBranch: string;
   expectedBaseCommit?: string;
@@ -315,124 +377,145 @@ export type RebaseOutcome =
   | { kind: "conflict"; preRebaseSha: string };
 
 /**
- * Refresh `baseBranch` from origin, then rebase the worktree's current branch
- * onto it. Aborts cleanly on conflict so callers can fall back to pushing the
- * un-rebased branch. Caller is responsible for re-running any post-rebase
- * verification (e.g. `bun run check`) and reverting via `preRebaseSha` if
- * desired.
+ * Refresh `baseBranch` from origin, then rebase `commit` onto it in the host
+ * clone. A clean result is checked out in the workspace so the caller can
+ * re-run its verification there; on failure publish `preRebaseSha` instead. A
+ * conflict leaves the workspace as it was.
  */
 export async function rebaseOntoFreshBase(
   args: RebaseOntoBaseArgs,
 ): Promise<RebaseOutcome> {
   const base = args.expectedBaseCommit === undefined ? undefined : { branch: args.baseBranch, commit: args.expectedBaseCommit };
   if (base) validatePinnedGitBase(base);
-  await withBareLock(args.bareDir, async () => {
-    await gitMust(
-      [
-        "fetch",
-        args.freshTokenUrl,
-        `+refs/heads/${args.baseBranch}:refs/heads/${args.baseBranch}`,
-      ],
-      { ...args, cwd: args.bareDir },
-    );
-    // Fail before rebase can mutate the reviewed artifact if the selected branch moved.
+  const inHost = { ...args, cwd: args.bareDir };
+  const baseRef = `refs/heads/${args.baseBranch}`;
+  const rebasedRef = `refs/gary/rebased/${args.branch}`;
+  const outcome = await withBareLock(args.bareDir, async (): Promise<RebaseOutcome> => {
+    await gitMust(["fetch", "--no-write-fetch-head", args.freshTokenUrl, `+${baseRef}:${baseRef}`], inHost);
+    // Fail before publishing if the selected branch moved.
     if (base) await verifyLocalBase(base, args.bareDir, args);
+    if ((await gitRun(["merge-base", "--is-ancestor", baseRef, args.commit], inHost)).exitCode === 0) {
+      return { kind: "no_op", sha: args.commit };
+    }
+    // Exit 1 is a conflict; anything else above 0 is a broken command.
+    const merged = await gitRun([`--attr-source=${baseRef}`, "merge-tree", "--write-tree", `--merge-base=${args.commit}~1`, baseRef, args.commit], inHost);
+    if (merged.exitCode === 1) return { kind: "conflict", preRebaseSha: args.commit };
+    if (merged.exitCode !== 0) throw new Error(`git merge-tree failed (exit ${merged.exitCode}): ${merged.stderr.trim()}`);
+    const message = (await gitMust(["log", "--max-count=1", "--format=%B", args.commit], inHost)).stdout.trim();
+    const rebased = await commitTree(inHost, merged.stdout.trim(), baseRef, message);
+    await gitMust(["update-ref", rebasedRef, rebased], inHost);
+    return { kind: "clean", preRebaseSha: args.commit, postRebaseSha: rebased };
   }, args);
-  const pre = (
-    await gitMust(["rev-parse", "HEAD"], { ...args, cwd: args.worktreePath })
-  ).stdout.trim();
-  const r = await gitRun(["rebase", base?.commit ?? args.baseBranch], {
-    ...args,
-    cwd: args.worktreePath,
-  });
-  if (r.exitCode !== 0) {
-    await gitRun(["rebase", "--abort"], { ...args, cwd: args.worktreePath });
-    return { kind: "conflict", preRebaseSha: pre };
+  if (outcome.kind === "clean") {
+    const inWorkspace = { ...args, cwd: args.worktreePath };
+    await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, `+${rebasedRef}:${rebasedRef}`, `+${baseRef}:${baseRef}`], inWorkspace);
+    await gitMust(["reset", "--quiet", "--hard", outcome.postRebaseSha], inWorkspace);
   }
-  const post = (
-    await gitMust(["rev-parse", "HEAD"], { ...args, cwd: args.worktreePath })
-  ).stdout.trim();
-  if (pre === post) return { kind: "no_op", sha: post };
-  return { kind: "clean", preRebaseSha: pre, postRebaseSha: post };
+  return outcome;
 }
 
+/** Publish exactly `sourceCommit`, a commit the host captured or built, as `branch`. */
 export async function pushBranch(args: {
-  worktreePath: string;
+  bareDir: string;
   freshTokenUrl: string;
   branch: string;
-  /** Publish this exact checked commit even if the local branch moves. */
-  sourceCommit?: string;
+  sourceCommit: string;
 } & DeadlineOptions): Promise<void> {
-  const { branch, freshTokenUrl, worktreePath, sourceCommit } = args;
-  if (sourceCommit !== undefined && (typeof sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(sourceCommit))) {
+  const { bareDir, branch, freshTokenUrl, sourceCommit } = args;
+  if (typeof sourceCommit !== "string" || !/^[a-fA-F0-9]{40}$/.test(sourceCommit)) {
     throw new Error("invalid_push_source_commit");
   }
-  const sourceRefspec = sourceCommit === undefined
-    ? `${branch}:${branch}`
-    : `${sourceCommit}:refs/heads/${branch}`;
   // `--force-with-lease` (no value) compares against the local remote-tracking
-  // ref. Bare clones with worktrees never populate `refs/remotes/origin/*`, so
-  // that form refuses every push with "stale info" once the branch exists on
-  // the remote (e.g. on a retry, or when picking a ticket back up). Look up
-  // the current remote SHA and pass it as an explicit expected value so the
-  // lease has accurate input. An empty value tells git to expect the ref to
-  // be absent, which is correct for first-time pushes.
+  // ref, which a bare clone does not have, so that form refuses every push with
+  // "stale info" once the branch exists on the remote (e.g. on a retry, or when
+  // picking a ticket back up). Look up the current remote SHA and pass it as an
+  // explicit expected value so the lease has accurate input. An empty value
+  // tells git to expect the ref to be absent, which is correct for first-time
+  // pushes.
   const lsr = await gitRun(
     ["ls-remote", freshTokenUrl, `refs/heads/${branch}`],
-    { ...args, cwd: worktreePath },
+    { ...args, cwd: bareDir },
   );
   const expectedSha = lsr.stdout.trim().split(/\s+/)[0] ?? "";
   await gitMust(
     [
       "push",
       freshTokenUrl,
-      sourceRefspec,
+      `${sourceCommit}:refs/heads/${branch}`,
       `--force-with-lease=${branch}:${expectedSha}`,
     ],
-    { ...args, cwd: worktreePath },
+    { ...args, cwd: bareDir },
   );
 }
 
+/** A branch name as a full ref, so a tag of the same name cannot stand in for it. */
+function baseRevision(base: string): string {
+  return /^[a-f0-9]{40}$/.test(base) ? base : `refs/heads/${base}`;
+}
+
+// The three below read the host clone. `commit` comes from captureCommit or a rebase.
+
 export async function hasCommitsAhead(
-  worktreePath: string,
-  baseBranch: string,
+  bareDir: string,
+  base: string,
+  commit: string,
   opts: DeadlineOptions = {},
 ): Promise<boolean> {
   const r = await gitRun(
-    ["rev-list", "--count", `${baseBranch}..HEAD`],
-    { ...opts, cwd: worktreePath },
+    ["rev-list", "--count", `${baseRevision(base)}..${commit}`],
+    { ...opts, cwd: bareDir },
   );
   if (r.exitCode !== 0) return false;
   return Number(r.stdout.trim()) > 0;
 }
 
-export async function getHeadSha(worktreePath: string, opts: DeadlineOptions = {}): Promise<string> {
-  const r = await gitMust(["rev-parse", "HEAD"], { ...opts, cwd: worktreePath });
-  return r.stdout.trim();
-}
-
 export async function getDiff(
-  worktreePath: string,
-  baseBranch: string,
+  bareDir: string,
+  base: string,
+  commit: string,
   opts: DeadlineOptions = {},
 ): Promise<string> {
-  const r = await gitMust(["diff", `${baseBranch}...HEAD`], {
-    ...opts,
-    cwd: worktreePath,
-  });
-  return r.stdout;
+  // The base's attributes apply, so files the project marks as generated stay
+  // out; the change's own attributes do not.
+  const git = [`--attr-source=${baseRevision(base)}`, "--literal-pathspecs"];
+  const range = `${baseRevision(base)}...${commit}`;
+  const inHost = { ...opts, cwd: bareDir };
+  const diff = (await gitMust([...git, "diff", range], inHost)).stdout;
+  // One NUL byte makes Git print "Binary files differ" for a source file that
+  // still runs, so show those as text.
+  const binary = (await gitMust([...git, "diff", "--numstat", "-z", "--no-renames", range], inHost)).stdout
+    .split("\0").filter(line => line.startsWith("-\t-\t")).map(line => line.slice(4)).filter(path => !MEDIA_FILE.test(path));
+  if (binary.length === 0) return diff;
+  // A path that is not valid UTF-8 cannot be passed back to Git to show the file.
+  if (binary.some(path => path.includes("\uFFFD"))) throw new Error("undecodable_path_in_diff");
+  // Fields are path, attribute, value. "unset" means the base says not to show it.
+  const attributes = (await gitMust([...git, "check-attr", "-z", "diff", "--", ...binary], inHost)).stdout.split("\0");
+  const hidden = binary.filter((_, i) => attributes[i * 3 + 2] !== "unset");
+  if (hidden.length === 0) return diff;
+  const text = (await gitMust([...git, "diff", "--text", "--no-renames", range, "--", ...hidden], inHost)).stdout;
+  return `${diff}\n${text.replaceAll("\0", "\\0")}`;
 }
 
+/** Formats a diff cannot usefully show. Anything else Git calls binary is shown as text. */
+const MEDIA_FILE = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|ttf|otf|eot|mp[34]|m4a|mov|webm|ogg|wav|pdf)$/i;
+
 export async function getCommitLog(
-  worktreePath: string,
-  baseBranch: string,
+  bareDir: string,
+  base: string,
+  commit: string,
   opts: DeadlineOptions = {},
 ): Promise<string> {
   const r = await gitMust(
-    ["log", `${baseBranch}..HEAD`, "--pretty=format:%h %s"],
-    { ...opts, cwd: worktreePath },
+    ["log", `${baseRevision(base)}..${commit}`, "--pretty=format:%h %s"],
+    { ...opts, cwd: bareDir },
   );
   return r.stdout;
+}
+
+/** What the workspace currently calls HEAD. For observation only; publish what captureCommit returns. */
+export async function getHeadSha(worktreePath: string, opts: DeadlineOptions = {}): Promise<string> {
+  const r = await gitMust(["rev-parse", "HEAD"], { ...opts, cwd: worktreePath });
+  return r.stdout.trim();
 }
 
 /** Convert a free-form string to a kebab-case slug, max 40 chars. */

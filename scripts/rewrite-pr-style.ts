@@ -12,7 +12,6 @@ import {
   loadGLMChain,
   loadLinearConfig,
 } from "../src/config.ts";
-import { getCommitLog, getDiff } from "../src/git.ts";
 import {
   PR_BODY_TASK_INSTRUCTIONS,
   PR_TITLE_TASK_INSTRUCTIONS,
@@ -64,10 +63,6 @@ if (!ticketMatch?.[1]) {
 const ticketId = ticketMatch[1];
 console.log(`  ticket: ${ticketId}`);
 
-// Find the worktree for this ticket.
-const worktreePath = `${gary.workspacesDir}/${ticketId}`;
-console.log(`  worktree: ${worktreePath}`);
-
 // Fetch the issue from Linear so we can render the same prompt context the
 // handler would have used.
 const linear = new LinearAdapter({ gary, linear: loadLinearConfig() });
@@ -81,8 +76,14 @@ if (!issue) {
 }
 
 // Diff and commit log.
-const diff = await getDiff(worktreePath, "main");
-const commitLog = await getCommitLog(worktreePath, "main");
+const gh = (...args: string[]): string => {
+  const r = spawnSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0) throw new Error(`gh ${args[0]} ${args[1]} failed: ${r.stderr}`);
+  return r.stdout;
+};
+const diff = gh("pr", "diff", prNumber, "--repo", repo);
+const commitLog = gh("pr", "view", prNumber, "--repo", repo, "--json", "commits",
+  "--jq", '.commits[] | .oid[:7] + " " + .messageHeadline').trim();
 console.log(`  diff length: ${diff.length} bytes`);
 console.log(`  commits:\n${commitLog.split("\n").map((l) => "    " + l).join("\n")}`);
 

@@ -3,6 +3,7 @@ import type { GitHubClient } from "../src/adapters/github.ts";
 import type { GLMClient } from "../src/adapters/glm.ts";
 import type { AssignedIssue, LinearAdapter } from "../src/adapters/linear.ts";
 import * as agent from "../src/agent/loop.ts";
+import { ExecutorCleanupUncertainError } from "../src/executors/cleanup-guard.ts";
 import * as executorFactory from "../src/executors/factory.ts";
 import type { Executor } from "../src/executors/index.ts";
 import * as git from "../src/git.ts";
@@ -40,13 +41,22 @@ function makeFixture() {
     run: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false }),
     readFile: async () => "fixture", writeFile: async () => {}, listFiles: async () => [], grep: async () => [],
   };
-  restoreAfter(spyOn(executorFactory, "createWorkspaceExecutor")).mockReturnValue(executor);
+  const steps: string[] = [];
+  let containerSurvives = false;
+  restoreAfter(spyOn(executorFactory, "releaseWorkspace")).mockImplementation(async (path) => { steps.push(`release ${path}`); });
+  restoreAfter(spyOn(executorFactory, "createWorkspaceExecutor")).mockImplementation((_path, opts) => {
+    // The agent loop hands the failure to the model, so only the guard remembers it.
+    if (containerSurvives) try {
+      opts!.cleanupGuard!.markUncertain({ container: "gary-exec-offline", reason: "removal_failed", exitCode: 1, timedOut: false });
+    } catch { /* As the loop does. */ }
+    return executor;
+  });
   restoreAfter(spyOn(skills, "loadProjectContext")).mockReturnValue({ claudeMd: null, agentsMd: null, hasBeads: false });
   restoreAfter(spyOn(skills, "loadSkillIndex")).mockReturnValue([]);
   restoreAfter(spyOn(git, "ensureBareClone")).mockResolvedValue("/offline/repos/fixture.git");
-  restoreAfter(spyOn(git, "createWorktree")).mockResolvedValue(undefined);
+  restoreAfter(spyOn(git, "createWorktree")).mockImplementation(async (args) => { steps.push(`create ${args.worktreePath}`); });
   restoreAfter(spyOn(git, "hasCommitsAhead")).mockResolvedValue(true);
-  restoreAfter(spyOn(git, "gitRun")).mockImplementation(async () => ({ stdout: head, stderr: "", exitCode: 0 }));
+  restoreAfter(spyOn(git, "captureCommit")).mockImplementation(async () => head);
   const push = restoreAfter(spyOn(git, "pushBranch")).mockResolvedValue(undefined);
   const markResponded = restoreAfter(spyOn(queries, "markPrCommentsResponded")).mockImplementation(() => {});
   restoreAfter(spyOn(agent, "runAgentLoop")).mockImplementation(async () => {
@@ -75,9 +85,10 @@ function makeFixture() {
     },
   };
   return {
-    db, spend, deps, push, postComment, comment, markResponded, close,
+    db, spend, deps, steps, push, postComment, comment, markResponded, close,
     closeDuringAgent() { closeDuringAgent = true; },
     replyOnly() { agentMakesCommit = false; },
+    leaveContainerRunning() { containerSurvives = true; },
     ci: () => runCiFailureHandler(deps, { issue, repo: "fixture/repo", prNumber: 1, branch: "fixture", headSha: "before" }),
     review: () => runPrReviewHandler(deps, { issue, repo: "fixture/repo", prGithubId: 1, prNumber: 1, branch: "fixture" }),
     answer: () => runAnswerHandler(deps, { issue, repo: "fixture/repo", comments: [] }),
@@ -138,5 +149,23 @@ describe("handler publication guards", () => {
     expect(f.comment).toHaveBeenCalledTimes(1);
     expect(f.postComment).toHaveBeenCalledTimes(1);
     expect(f.markResponded).toHaveBeenCalledTimes(1);
+  });
+
+  for (const kind of ["ci", "review"] as const) it(`publishes nothing from a ${kind} run whose container may still be running`, async () => {
+    f.leaveContainerRunning();
+    await expect(f[kind]()).rejects.toThrow(ExecutorCleanupUncertainError);
+    expect(f.push).not.toHaveBeenCalled();
+    expect(f.comment).not.toHaveBeenCalled();
+  });
+
+  for (const kind of ["ci", "review", "answer"] as const) it(`clears leftover containers before replacing the ${kind} workspace`, async () => {
+    await f[kind]();
+    const path = `/offline/workspaces/FIX-1${kind === "answer" ? "-answer" : ""}`;
+    expect(f.steps).toEqual([`release ${path}`, `create ${path}`]);
+  });
+
+  for (const kind of ["ci", "review"] as const) it(`pushes the exact commit captured after the ${kind} run`, async () => {
+    await f[kind]();
+    expect(f.push.mock.calls[0]?.[0]).toMatchObject({ bareDir: "/offline/repos/fixture.git", branch: "fixture", sourceCommit: "after" });
   });
 });

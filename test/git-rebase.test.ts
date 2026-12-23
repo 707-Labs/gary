@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitMust, gitRun, rebaseOntoFreshBase } from "../src/git.ts";
+import { captureCommit, createWorktree, ensureBareClone, gitMust, gitRun, rebaseOntoFreshBase } from "../src/git.ts";
 
 async function init(dir: string, bare = false) {
   // -b main: don't depend on the machine's init.defaultBranch
@@ -22,29 +22,22 @@ async function commit(dir: string, file: string, contents: string, msg: string) 
 describe("rebaseOntoFreshBase", () => {
   let root: string;
   let origin: string; // simulated remote (non-bare so we can commit to it)
-  let local: string; // gary's bare clone
-  let worktree: string; // gary's worktree off a feature branch
+  let local: string; // gary's host-only clone
+  let worktree: string; // ticket workspace on a feature branch
   let baseSha: string;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), "gary-rebase-"));
     origin = join(root, "origin");
-    local = join(root, "local.git");
     worktree = join(root, "wt");
 
     await init(origin);
     await commit(origin, "a.txt", "v1\n", "init");
     baseSha = (await gitMust(["rev-parse", "HEAD"], { cwd: origin })).stdout.trim();
 
-    // Bare clone of origin, then worktree off main with one feature commit.
-    await gitMust(["clone", "--bare", origin, local]);
-    await gitMust(
-      ["worktree", "add", "-B", "feat", worktree, "main"],
-      { cwd: local },
-    );
-    await gitMust(["config", "user.email", "g@g"], { cwd: worktree });
-    await gitMust(["config", "user.name", "g"], { cwd: worktree });
-    await gitMust(["config", "commit.gpgsign", "false"], { cwd: worktree });
+    // Host clone of origin, then a workspace off main with one feature commit.
+    local = await ensureBareClone({ owner: "o", repo: "local", reposDir: join(root, "repos"), freshTokenUrl: origin });
+    await createWorktree({ bareDir: local, worktreePath: worktree, branch: "feat", baseBranch: "main", authorName: "g", authorEmail: "g@g" });
     await commit(worktree, "feat.txt", "feature\n", "feat: add feat.txt");
   });
 
@@ -56,6 +49,8 @@ describe("rebaseOntoFreshBase", () => {
     const r = await rebaseOntoFreshBase({
       bareDir: local,
       worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });
@@ -72,6 +67,8 @@ describe("rebaseOntoFreshBase", () => {
     const r = await rebaseOntoFreshBase({
       bareDir: local,
       worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });
@@ -102,6 +99,8 @@ describe("rebaseOntoFreshBase", () => {
     const r = await rebaseOntoFreshBase({
       bareDir: local,
       worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });

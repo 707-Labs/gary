@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { assertRemoteBase, createWorktree, ensureBareClone, getDiff, gitMust, isSafeGitBranch, rebaseOntoFreshBase, type PinnedGitBase } from '../src/git.ts';
+import { assertRemoteBase, captureCommit, createWorktree, ensureBareClone, getDiff, gitMust, isSafeGitBranch, rebaseOntoFreshBase, type PinnedGitBase } from '../src/git.ts';
 
 describe('pinned remote coding base with real local Git repositories', () => {
   let root: string, origin: string, reposDir: string, worktreePath: string;
@@ -17,7 +17,7 @@ describe('pinned remote coding base with real local Git repositories', () => {
   const cloneArgs = () => ({ owner: 'fixture', repo: 'repo', reposDir, freshTokenUrl: origin });
   const worktreeArgs = (bareDir: string) => ({ bareDir, worktreePath, branch: 'ERT-3181-task',
     baseBranch: base.branch, expectedBaseCommit: base.commit, authorName: 'Fixture', authorEmail: 'fixture@example.invalid' });
-  const rebaseArgs = (bareDir: string) => ({ bareDir, worktreePath, freshTokenUrl: origin,
+  const rebaseArgs = (bareDir: string, commit: string) => ({ bareDir, worktreePath, branch: 'ERT-3181-task', commit, freshTokenUrl: origin,
     baseBranch: base.branch, expectedBaseCommit: base.commit });
 
   beforeEach(async () => {
@@ -39,10 +39,11 @@ describe('pinned remote coding base with real local Git repositories', () => {
     expect(await command(worktreePath, 'rev-parse', 'HEAD')).toBe(base.commit);
     expect(readFileSync(join(worktreePath, 'prerequisite.test.ts'), 'utf8')).toBe('separate test repair\n');
     const head = await commit(worktreePath, 'app.ts', 'task fix\n');
-    const diff = await getDiff(worktreePath, base.commit);
+    expect(await captureCommit({ bareDir, worktreePath, branch: 'ERT-3181-task' })).toBe(head);
+    const diff = await getDiff(bareDir, base.commit, head);
     expect(diff).toContain('task fix'); expect(diff).not.toContain('prerequisite.test.ts');
-    expect(await rebaseOntoFreshBase(rebaseArgs(bareDir))).toEqual({ kind: 'no_op', sha: head });
-    await assertRemoteBase({ base, freshTokenUrl: origin, worktreePath });
+    expect(await rebaseOntoFreshBase(rebaseArgs(bareDir, head))).toEqual({ kind: 'no_op', sha: head });
+    await assertRemoteBase({ base, freshTokenUrl: origin, bareDir });
     expect(await command(bareDir, 'rev-parse', 'main')).toBe(mainCommit);
   });
 
@@ -71,7 +72,7 @@ describe('pinned remote coding base with real local Git repositories', () => {
     await command(origin, 'branch', '-D', branch);
     expect(await command(bareDir, 'rev-parse', branch)).toBe(base.commit);
     await expect(ensureBareClone({ ...cloneArgs(), base })).rejects.toThrow();
-    await expect(assertRemoteBase({ base, freshTokenUrl: origin, worktreePath: bareDir })).rejects.toThrow();
+    await expect(assertRemoteBase({ base, freshTokenUrl: origin, bareDir })).rejects.toThrow();
   });
 
   it('checks the local base pin before removing an existing workspace', async () => {
@@ -95,11 +96,12 @@ describe('pinned remote coding base with real local Git repositories', () => {
     if (mode === 'advance') {
       await command(origin, 'checkout', '-q', branch); await commit(origin, 'prerequisite.test.ts', 'moved prerequisite\n');
     } else await command(origin, 'branch', '-D', branch);
-    await expect(rebaseOntoFreshBase(rebaseArgs(bareDir))).rejects.toThrow();
+    await captureCommit({ bareDir, worktreePath, branch: 'ERT-3181-task' });
+    await expect(rebaseOntoFreshBase(rebaseArgs(bareDir, head))).rejects.toThrow();
     expect(await command(worktreePath, 'rev-parse', 'HEAD')).toBe(head);
     expect(await command(worktreePath, 'status', '--porcelain=v1')).toBe('');
     expect(readFileSync(join(worktreePath, 'prerequisite.test.ts'), 'utf8')).toBe('separate test repair\n');
-    await expect(assertRemoteBase({ base, freshTokenUrl: origin, worktreePath })).rejects.toThrow();
+    await expect(assertRemoteBase({ base, freshTokenUrl: origin, bareDir })).rejects.toThrow();
   });
 
   it('rejects refspec/revision syntax before creating a repository directory', async () => {

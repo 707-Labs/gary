@@ -2,7 +2,6 @@ import { throwIfExpired, type DeadlineOptions } from "../deadline.ts";
 import { runProcess } from "./process.ts";
 import { runJournaledDockerInvocation, type ExecutorTestJob } from "./job-journal.ts";
 import { log } from "../logger.ts";
-import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { Executor, ExecResult, GrepMatch, RunOpts } from "./index.ts";
 import { WorkspaceBoundaryError } from "./local.ts";
@@ -38,8 +37,8 @@ interface InvocationOptions extends DeadlineOptions {
 
 /**
  * Runs every model-controlled command in a fresh, credential-free container.
- * The worktree is the only writable host mount. Git's worktree metadata is
- * mounted separately because `.git` points into Gary's bare repository.
+ * The workspace is the only host mount. It is a standalone clone, so commits
+ * work without reaching any other repository on the host.
  */
 export class DockerExecutor implements Executor {
   readonly workspaceRoot: string;
@@ -52,7 +51,6 @@ export class DockerExecutor implements Executor {
   private readonly dockerBinary: string;
   private readonly uid: number;
   private readonly gid: number;
-  private readonly gitCommonDir: string | null;
   private readonly bunCacheVolume: string | null;
   private readonly fixedEnvironment: Readonly<Record<string, string>>;
   private readonly storybookScratch: boolean;
@@ -79,7 +77,6 @@ export class DockerExecutor implements Executor {
     this.dockerBinary = opts.dockerBinary ?? "docker";
     this.uid = process.getuid?.() ?? 1000;
     this.gid = process.getgid?.() ?? 1000;
-    this.gitCommonDir = discoverGitCommonDir(this.workspaceRoot);
     this.bunCacheVolume = opts.bunCacheVolume?.trim() || null;
     const fixed = opts.fixedEnvironment ?? {};
     const entries = Object.getOwnPropertyDescriptors(fixed);
@@ -91,7 +88,6 @@ export class DockerExecutor implements Executor {
     }
     this.fixedEnvironment = Object.freeze(Object.fromEntries(Object.entries(entries).map(([key, descriptor]) => [key, descriptor.value as string])));
     assertMountSafe(this.workspaceRoot);
-    if (this.gitCommonDir) assertMountSafe(this.gitCommonDir);
     if (this.bunCacheVolume && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(this.bunCacheVolume)) {
       throw new Error(`invalid Docker volume name: ${this.bunCacheVolume}`);
     }
@@ -231,12 +227,6 @@ export class DockerExecutor implements Executor {
     if (this.storybookScratch) {
       args.push("--tmpfs", `/workspace/storybook-static:rw,noexec,nosuid,nodev,size=512m,uid=${this.uid},gid=${this.gid}`);
     }
-    if (this.gitCommonDir) {
-      args.push(
-        "--mount",
-        `type=bind,src=${this.gitCommonDir},dst=${this.gitCommonDir}${mountMode}`,
-      );
-    }
     if (this.bunCacheVolume) {
       args.push(
         "--mount",
@@ -262,7 +252,7 @@ export class DockerExecutor implements Executor {
       return runJournaledDockerInvocation({
         context: opts.testJob, workspaceRoot: this.workspaceRoot, image: this.image, args,
         cleanupGuard: this.cleanupGuard,
-        mountedRoots: [this.workspaceRoot, ...(this.gitCommonDir ? [this.gitCommonDir] : [])],
+        mountedRoots: [this.workspaceRoot],
         options: {
           ...(opts.signal ? { signal: opts.signal } : {}),
           ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
@@ -301,25 +291,32 @@ export class DockerExecutor implements Executor {
   }
 }
 
-function discoverGitCommonDir(workspaceRoot: string): string | null {
-  const dotGit = resolve(workspaceRoot, ".git");
-  if (!existsSync(dotGit)) return null;
-  let text: string;
-  try {
-    text = readFileSync(dotGit, "utf8").trim();
-  } catch {
-    return null;
+/**
+ * Remove containers that can still write to `workspaceRoot`: a crashed Gary, or
+ * a removal that failed, can leave one running. Call it before host Git touches
+ * a new workspace at that path. Throws if it cannot be sure they are gone.
+ */
+export async function removeWorkspaceContainers(
+  workspaceRoot: string,
+  opts: DeadlineOptions & { dockerBinary?: string } = {},
+): Promise<void> {
+  const { dockerBinary = "docker", ...deadline } = opts;
+  const root = resolve(workspaceRoot);
+  assertMountSafe(root);
+  const docker = async (...args: string[]): Promise<string> => {
+    const result = await runProcess(dockerBinary, args, { ...deadline, timeoutMs: 15_000 });
+    if (result.exitCode !== 0) throw new Error(`workspace_container_cleanup_failed: ${result.stderr.trim()}`);
+    return result.stdout;
+  };
+  const containers = (await docker("ps", "--all", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Mounts}}"))
+    .split("\n").filter(Boolean).map((line) => line.split("\t"));
+  for (const [id, name, mounts] of containers) {
+    // Docker Desktop reports host paths with a prefix.
+    if (!id || !mounts?.split(",").some((mount) => mount.endsWith(root))) continue;
+    if (!name?.startsWith("gary-exec-")) throw new Error(`workspace_mounted_by_another_container: ${name}`);
+    log.warn("removing leftover container", { container: name, workspace: root });
+    await docker("rm", "--force", id);
   }
-  if (!text.startsWith("gitdir: ")) throw new Error(`unsupported .git file in ${workspaceRoot}`);
-  const gitDir = resolve(text.slice("gitdir: ".length));
-  const marker = `${sep}worktrees${sep}`;
-  const markerAt = gitDir.lastIndexOf(marker);
-  if (markerAt < 0) throw new Error(`worktree gitdir lacks /worktrees/: ${gitDir}`);
-  const common = gitDir.slice(0, markerAt);
-  if (!common.endsWith(".git") || !existsSync(common)) {
-    throw new Error(`invalid worktree common git directory: ${common}`);
-  }
-  return common;
 }
 
 function assertMountSafe(path: string): void {

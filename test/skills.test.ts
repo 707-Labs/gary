@@ -151,6 +151,16 @@ describe("loadSkillIndex", () => {
 });
 
 describe("loadProjectContext", () => {
+  it("follows CLAUDE.md links inside the workspace but never out of it", () => {
+    writeFileSync(resolve(outside, "secret"), "host secret");
+    writeFileSync(resolve(workspace, "AGENTS.md"), "house rules");
+    symlinkSync("AGENTS.md", resolve(workspace, "CLAUDE.md"));
+    expect(loadProjectContext(workspace).claudeMd).toBe("house rules");
+    rmSync(resolve(workspace, "CLAUDE.md"));
+    symlinkSync(resolve(outside, "secret"), resolve(workspace, "CLAUDE.md"));
+    expect(loadProjectContext(workspace).claudeMd).toBeNull();
+  });
+
   it("returns nulls when files missing", () => {
     expect(loadProjectContext(workspace)).toEqual({
       claudeMd: null,

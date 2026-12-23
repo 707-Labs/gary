@@ -11,6 +11,7 @@ import { type AgentLoopArgs, type AgentLoopResult, type PhaseSpec, runAgentLoop,
 import { composeSystemPrompt } from "../agent/prompts.ts";
 import {
   assertRemoteBase,
+  captureCommit,
   validatePinnedGitBase,
   type PinnedGitBase,
   createWorktree,
@@ -23,8 +24,9 @@ import {
   pushBranch,
   rebaseOntoFreshBase,
   slugify,
+  squashReviewed,
 } from "../git.ts";
-import { createWorkspaceExecutor, type WorkspaceExecutorProfile } from "../executors/factory.ts";
+import { createWorkspaceExecutor, releaseWorkspace, type WorkspaceExecutorProfile } from "../executors/factory.ts";
 import { bindExecutorDeadline, type Executor, type ExecResult } from "../executors/index.ts";
 import { ExecutorCleanupGuard, ExecutorCleanupUncertainError } from "../executors/cleanup-guard.ts";
 import { createDeadline, DeadlineExceededError, throwIfExpired, type DeadlineOptions } from "../deadline.ts";
@@ -115,7 +117,7 @@ function checkFixupTaskInstructions(checkCommand: string): string {
 Rules:
 - Run \`${checkCommand}\` and confirm it exits 0 BEFORE calling finish.
 - Only fix what's broken — don't refactor unrelated code.
-- If the failure is in code you didn't touch, investigate before assuming it's pre-existing. ${checkCommand === CHECK_COMMAND ? "The pre-push hook runs the same command, so anything failing here will block your push." : "The host requires this gate to pass before publication."}
+- If the failure is in code you didn't touch, investigate before assuming it's pre-existing. ${checkCommand === CHECK_COMMAND ? "The host runs the same command before it pushes, so anything failing here will block your push." : "The host requires this gate to pass before publication."}
 - Commit your fix-up changes before calling finish.
 - First distinguish a changed-code failure from an existing repository failure or unavailable tooling/dependencies. Cite the first actionable error; do not change unrelated code to bypass an environment problem.
 - After two attempts reproduce the same failure without new evidence, call report_blocked with the error and partial progress. A blocked exit does not require a passing check.`;
@@ -129,7 +131,7 @@ You can use tools to read, edit, run bash commands, and commit. When you're done
 Rules:
 - Read before you write. Look at the existing code, the project's conventions (CLAUDE.md, AGENTS.md, .claude/skills/), and any related files before changing anything.
 - Make the smallest change that solves the ticket. Don't refactor unrelated code.
-- BEFORE calling finish, run \`${checkCommand}\`${checkCommand === CHECK_COMMAND ? " (the project's typecheck/svelte-check command)" : " (the host-required full verification gate)"}. If there are errors caused by your changes, fix them and re-run. ${checkCommand === CHECK_COMMAND ? "The repo has a pre-push hook that runs the same command — your push will be rejected if it fails." : "The host independently verifies this gate before publication."}
+- BEFORE calling finish, run \`${checkCommand}\`${checkCommand === CHECK_COMMAND ? " (the project's typecheck/svelte-check command)" : " (the host-required full verification gate)"}. If there are errors caused by your changes, fix them and re-run. ${checkCommand === CHECK_COMMAND ? "The host runs the same command before it pushes and will not push if it fails." : "The host independently verifies this gate before publication."}
 - Run other tests if there's an obvious command for the area you touched (look at package.json scripts and tests in the changed file's directory). If tests fail, try to fix them.
 - If the ticket is ambiguous, make a reasonable choice and note it in finish()'s summary.
 - If you cannot complete or verify the task, call report_blocked with the concrete blocker, partial work, and what a human must resolve. Do not use finish() for partial progress.
@@ -388,7 +390,7 @@ async function runCodeHandlerWithinDeadline(
     try {
       const refs = ["rev-parse", "HEAD", "HEAD^{tree}", `${codeBase ? "refs/heads/" : ""}${baseBranch}^{commit}`, `refs/heads/${branch}^{commit}`];
       const before = await gitMust(refs, { ...budget, cwd: worktreePath });
-      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=all"], { ...budget, cwd: worktreePath });
+      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty"], { ...budget, cwd: worktreePath });
       const after = await gitMust(refs, { ...budget, cwd: worktreePath });
       const parts = before.stdout.trim().split("\n");
       if (before.stdout !== after.stdout || status.stdout !== "" || parts.length !== 4
@@ -411,7 +413,7 @@ async function runCodeHandlerWithinDeadline(
     if (!deps.onPublicationReceipt) return { headSha: null, worktreeClean: null };
     try {
       const head = await getHeadSha(worktreePath, budget);
-      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=normal"], { ...budget, cwd: worktreePath });
+      const status = await gitMust(["status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=dirty"], { ...budget, cwd: worktreePath });
       return { headSha: /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head) ? head : null, worktreeClean: status.stdout.length === 0 };
     } catch { return { headSha: null, worktreeClean: null }; }
   };
@@ -457,6 +459,7 @@ async function runCodeHandlerWithinDeadline(
   budget.throwIfExpired();
   const authorEmail = `${viewer.login}@users.noreply.github.com`;
 
+  await releaseWorkspace(worktreePath, { deadlineMs: budget.deadlineMs, signal: budget.signal });
   await createWorktree({
     bareDir,
     worktreePath,
@@ -525,7 +528,8 @@ async function runCodeHandlerWithinDeadline(
   budget.throwIfExpired();
   if (loopResult.status === "timeout") throw new DeadlineExceededError();
 
-  const hasCommits = await hasCommitsAhead(worktreePath, baseRef, budget);
+  const capture = () => captureCommit({ bareDir, worktreePath, branch, deadlineMs: budget.deadlineMs, signal: budget.signal });
+  const hasCommits = await hasCommitsAhead(bareDir, baseRef, await capture(), budget);
 
   if (loopResult.status !== "finished") {
     if (hasCommits) {
@@ -554,8 +558,8 @@ async function runCodeHandlerWithinDeadline(
   // Trust-but-verify the check gate. The agent task instructions tell it
   // to run `bun run check` before finish, but it doesn't always honor that
   // (see ERT-1645). Re-running here lets us catch the failure and feed it
-  // back to the agent for a fix-up cycle, instead of hitting the pre-push
-  // hook with no recourse.
+  // back to the agent for a fix-up cycle. Nothing later would catch it: host
+  // Git skips the repo's pre-push hook (see host-git.ts).
   const checkPassed = await ensurePostFinishCheckPasses(deps, args, {
     executor,
     system,
@@ -578,6 +582,8 @@ async function runCodeHandlerWithinDeadline(
     reviewerGlm,
     fingerprint: reviewFingerprint,
     baseRef,
+    bareDir,
+    capture,
     worktreePath,
     budget,
     ...(beforeRequiredCheck ? { beforeRequiredCheck } : {}),
@@ -594,6 +600,11 @@ async function runCodeHandlerWithinDeadline(
   }
   const verificationReport = reviewOutcome.verificationReport;
   await assertCheckedArtifact?.();
+  // From here on publish what was approved, not what the workspace now holds.
+  // Strict mode publishes the checked commit itself, and only if nothing needs rebasing.
+  let publishCommit = strictArtifact ? reviewOutcome.commit : await squashReviewed({ bareDir, base: baseRef,
+    commit: reviewOutcome.commit, deadlineMs: budget.deadlineMs, signal: budget.signal });
+  if (strictArtifact && publishCommit !== checkedArtifact?.headSha) throw new Error("strict_publication_artifact_changed");
   const afterApproval = deps.onPublicationReceipt ? await observeGit() : { headSha: null, worktreeClean: null };
   if (deps.onPublicationReceipt) budget.throwIfExpired();
   let postRebaseCheck: CodePublicationReceipt["postRebaseCheck"] = "not_run";
@@ -606,6 +617,8 @@ async function runCodeHandlerWithinDeadline(
   const rebase = await rebaseOntoFreshBase({
     bareDir,
     worktreePath,
+    branch,
+    commit: publishCommit,
     freshTokenUrl: freshUrlForPush,
     baseBranch,
     ...(codeBase ? { expectedBaseCommit: codeBase.commit } : {}),
@@ -630,12 +643,13 @@ async function runCodeHandlerWithinDeadline(
         branch,
         exitCode: recheck.exitCode,
       });
-      await gitMust(["reset", "--hard", rebase.preRebaseSha], {
+      await gitMust(["reset", "--hard", reviewOutcome.commit], {
         cwd: worktreePath,
         deadlineMs: budget.deadlineMs,
         signal: budget.signal,
       });
     } else {
+      publishCommit = rebase.postRebaseSha;
       postRebaseCheck = recheck.timedOut ? "incomplete" : "passed";
       log.info("rebased onto fresh main", {
         issue: args.issue.identifier,
@@ -646,8 +660,8 @@ async function runCodeHandlerWithinDeadline(
     }
   }
 
-  const diff = await getDiff(worktreePath, baseRef, budget);
-  const log_ = await getCommitLog(worktreePath, baseRef, budget);
+  const diff = await getDiff(bareDir, baseRef, publishCommit, budget);
+  const log_ = await getCommitLog(bareDir, baseRef, publishCommit, budget);
 
   const generatedPrBody = await withCodingSpendRole(deps, args.issue.id, "publication_body", () => composePrBody(deps, {
     issue: args.issue,
@@ -673,17 +687,16 @@ async function runCodeHandlerWithinDeadline(
   budget.throwIfExpired();
   const beforePush = deps.onPublicationReceipt ? await observeGit() : { headSha: null, worktreeClean: null };
   if (deps.onPublicationReceipt) budget.throwIfExpired();
-  if (codeBase) await assertRemoteBase({ base: codeBase, freshTokenUrl: freshUrlForPush, worktreePath,
+  if (codeBase) await assertRemoteBase({ base: codeBase, freshTokenUrl: freshUrlForPush, bareDir,
     deadlineMs: budget.deadlineMs, signal: budget.signal });
   await assertCheckedArtifact?.();
   deps.assertCanPublish?.();
-  await pushBranch({ worktreePath, freshTokenUrl: freshUrlForPush, branch,
-    ...(strictArtifact ? { sourceCommit: checkedArtifact!.headSha } : {}),
+  await pushBranch({ bareDir, freshTokenUrl: freshUrlForPush, branch, sourceCommit: publishCommit,
     deadlineMs: budget.deadlineMs, signal: budget.signal });
   budget.throwIfExpired();
   const afterPush = deps.onPublicationReceipt ? await observeGit() : { headSha: null, worktreeClean: null };
   if (deps.onPublicationReceipt) budget.throwIfExpired();
-  if (codeBase) await assertRemoteBase({ base: codeBase, freshTokenUrl: freshUrlForPush, worktreePath,
+  if (codeBase) await assertRemoteBase({ base: codeBase, freshTokenUrl: freshUrlForPush, bareDir,
     deadlineMs: budget.deadlineMs, signal: budget.signal });
   await assertCheckedArtifact?.();
   deps.assertCanPublish?.();
@@ -1071,6 +1084,9 @@ async function escalateToReporter(
 interface ReviewLoopCtx {
   executor: Executor;
   baseRef: string;
+  bareDir: string;
+  /** Copies the workspace's HEAD into the host clone and returns its commit id. */
+  capture: () => Promise<string>;
   primaryRunLog: readonly RunLogEntry[];
   reviewerGlm: GLMClient;
   fingerprint: string;
@@ -1083,7 +1099,7 @@ interface ReviewLoopCtx {
 }
 
 type ReviewLoopOutcome =
-  | { kind: "approved"; verificationReport: string }
+  | { kind: "approved"; commit: string; verificationReport: string }
   | { kind: "escalated"; status?: "blocked" | "check_failed" | "review_failed"; summary?: string };
 
 async function runReviewLoop(
@@ -1106,7 +1122,8 @@ async function runReviewLoop(
     ctx.budget.throwIfExpired();
     round++;
     await ctx.assertCheckedArtifact?.();
-    const diff = await getDiff(ctx.worktreePath, ctx.baseRef, ctx.budget);
+    const commit = await ctx.capture();
+    const diff = await getDiff(ctx.bareDir, ctx.baseRef, commit, ctx.budget);
     const grepFn = async (pattern: string, glob?: string) =>
       ctx.executor.grep(pattern, glob);
     const untested = await findUntestedExports({ diff, grep: grepFn });
@@ -1216,6 +1233,7 @@ async function runReviewLoop(
       const report = outcome.review.verificationReport.trim();
       return {
         kind: "approved",
+        commit,
         verificationReport:
           report.length > 0
             ? outcome.review.verificationReport
