@@ -7,7 +7,10 @@
 # src/readonly-startup.ts refuses to start unless `git rev-parse HEAD` equals that
 # pin and no tracked file is modified, so a dirty tree is refused up front.
 #
-# usage: scripts/deploy.sh [--skip-tests]
+# --tickets installs scripts/com.707labs.gary.tickets.plist instead: Linear tickets
+# without Slack. That mode has no release pin, so startup does not check HEAD.
+#
+# usage: scripts/deploy.sh [--tickets] [--skip-tests]
 set -euo pipefail
 
 GARY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,14 +23,26 @@ LOG_DIR="$HOME/Library/Logs/gary"
 STDOUT="$LOG_DIR/stdout.log"
 STDERR="$LOG_DIR/stderr.log"
 SKIP_TESTS=0
+TICKETS=0
 for arg in "$@"; do
   case "$arg" in
     --skip-tests) SKIP_TESTS=1 ;;
-    *) echo "usage: $0 [--skip-tests]" >&2; exit 2 ;;
+    --tickets) TICKETS=1; TEMPLATE="$GARY_DIR/scripts/com.707labs.gary.tickets.plist" ;;
+    *) echo "usage: $0 [--tickets] [--skip-tests]" >&2; exit 2 ;;
   esac
 done
 
 cd "$GARY_DIR"
+if [[ "$TICKETS" -eq 1 ]]; then
+  # The agent runs the checkout named in the template. Without a release pin
+  # nothing else would notice that it is not the one tested here, and an older
+  # one may run model commands without the sandbox.
+  runs_from="$(plutil -extract WorkingDirectory raw "$TEMPLATE")"
+  if [[ "$(cd "$runs_from" 2> /dev/null && pwd -P)" != "$(pwd -P)" ]]; then
+    echo "[deploy] refusing: the agent would run $runs_from, not this checkout; deploy from there" >&2
+    exit 1
+  fi
+fi
 if [[ -n "$(git status --porcelain=v1 --untracked-files=no)" ]]; then
   echo "[deploy] refusing: tracked files are modified; the release pin must match HEAD exactly" >&2
   git status --short --untracked-files=no >&2
@@ -48,17 +63,29 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
   "$BUN" test
 fi
 
+if [[ "$TICKETS" -eq 1 ]]; then
+  # Gary would otherwise start, pay for model calls, then fail at the first command.
+  image="$(plutil -extract EnvironmentVariables.GARY_EXECUTOR_IMAGE raw "$TEMPLATE")"
+  docker_host="$(plutil -extract EnvironmentVariables.DOCKER_HOST raw "$TEMPLATE")"
+  if ! DOCKER_CONTEXT='' DOCKER_HOST="$docker_host" docker image inspect "$image" > /dev/null; then
+    echo "[deploy] refusing: Docker is not running or lacks $image; nothing was changed" >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$LOG_DIR" "$(dirname "$PLIST")"
 sed "s/__GARY_RELEASE__/$release/" "$TEMPLATE" > "$PLIST.tmp"
 plutil -lint "$PLIST.tmp" > /dev/null
-grep -q "<string>$release</string>" "$PLIST.tmp"
+if [[ "$TICKETS" -eq 0 ]]; then grep -q "<string>$release</string>" "$PLIST.tmp"; fi
 
 # Standing engineering's four pins are private host state, not template content.
 # They live in $STANDING_ENV (0600, KEY=value lines) and are re-applied on every
 # deploy. The file is never hashed into anything, so there is no circular pin.
 STANDING_ENV="${GARY_STANDING_ENGINEERING_ENV:-$HOME/.gary/runtime/standing-engineering.env}"
 STANDING_KEYS=(GARY_STANDING_ENGINEERING_CONFIG GARY_STANDING_ENGINEERING_CONFIG_SHA256 GARY_STANDING_ENGINEERING_AUTHORITY GARY_STANDING_ENGINEERING_AUTHORITY_SHA256)
-if [[ -e "$STANDING_ENV" ]]; then
+if [[ "$TICKETS" -eq 1 ]]; then
+  echo "[deploy] ticket mode: no Slack, conversations or standing engineering"
+elif [[ -e "$STANDING_ENV" ]]; then
   "$BUN" "$GARY_DIR/scripts/standing-engineering-env.ts" "$STANDING_ENV" "$release" > "$PLIST.standing"
   while IFS='=' read -r key value; do
     plutil -insert "EnvironmentVariables.$key" -string "$value" "$PLIST.tmp"
@@ -69,6 +96,25 @@ if [[ -e "$STANDING_ENV" ]]; then
 else
   echo "[deploy] no $STANDING_ENV; standing engineering stays disabled"
 fi
+# A failed ticket deploy must not leave an agent crash-looping, or a plist that
+# starts one at the next login. The previous agent is not started again: a canary
+# refuses to run unless HEAD still equals its release pin.
+# Checks a flag, not $?: that is 0 when a closed terminal or a kill ends the script.
+finished=0
+undo_failed_ticket_deploy() {
+  if [[ "$finished" -eq 1 || "$TICKETS" -eq 0 ]]; then return; fi
+  trap '' HUP INT TERM
+  launchctl bootout "$TARGET" > /dev/null 2>&1 || true
+  if [[ -e "$PLIST.previous" ]]; then mv "$PLIST.previous" "$PLIST"; else rm -f "$PLIST"; fi
+  echo "[deploy] Gary is stopped and the previous LaunchAgent file is back in place, not started" >&2
+}
+# An existing .previous is from a deploy that could not undo itself (power loss);
+# it is still the file to go back to.
+if [[ "$TICKETS" -eq 1 && -e "$PLIST" && ! -e "$PLIST.previous" ]]; then
+  cp -p "$PLIST" "$PLIST.previous.tmp"
+  mv "$PLIST.previous.tmp" "$PLIST.previous"
+fi
+trap undo_failed_ticket_deploy EXIT
 mv "$PLIST.tmp" "$PLIST"
 echo "[deploy] installed $PLIST"
 
@@ -115,4 +161,6 @@ if new_out | grep -q '"msg":"shared conversation unavailable"'; then
   exit 1
 fi
 pid="$(launchctl print "$TARGET" 2> /dev/null | awk '/^[[:space:]]+pid = /{print $3; exit}')"
+finished=1
+rm -f "$PLIST.previous"
 echo "[deploy] done: $release running as $TARGET (pid ${pid:-unknown})"
