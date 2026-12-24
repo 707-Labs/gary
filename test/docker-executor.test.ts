@@ -149,7 +149,7 @@ describe.skipIf(!Bun.which("rg"))("DockerExecutor search arguments, run by a loc
     workspace = join(root, "workspace"); dockerBinary = join(root, "docker");
     // Stands in for `docker run ... rg <args>`: the same arguments, started in the workspace.
     await writeFile(dockerBinary, `#!/bin/bash\n[ "$1" = run ] || exit 0\nwhile [ $# -gt 0 ] && [ "$1" != rg ]; do shift; done\ncd '${workspace}' && exec "$@"\n`, { mode: 0o755 });
-    for (const [path, text] of Object.entries({ ".ignore": "vendor\n", ".github/run.ts": "needle\n", "crlf.ts": "needle\r\n", "node_modules/dep/index.ts": "needle\n", "nul.ts": "needle \0\n", "src/a.ts": "needle\n", "vendor/v.ts": "needle\n", ".git/config.ts": "needle\n" })) {
+    for (const [path, text] of Object.entries({ ".ignore": "vendor\n", ".github/run.ts": "needle\n", "bom.ts": Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("needle\n")]), "crlf.ts": "needle\r\n", "node_modules/dep/index.ts": "needle\n", "nul.ts": "needle \0\n", "src/a.ts": "needle\n", "vendor/v.ts": "needle\n", ".git/config.ts": "needle\n" })) {
       await mkdir(dirname(join(workspace, path)), { recursive: true }); await writeFile(join(workspace, path), text);
     }
   });
@@ -157,7 +157,7 @@ describe.skipIf(!Bun.which("rg"))("DockerExecutor search arguments, run by a loc
 
   it("searches everything but .git when asked to, and skips ignored files otherwise", async () => {
     const paths = async (searchAll: boolean) => (await new DockerExecutor(workspace, { image: "none", dockerBinary, readOnly: true, searchAll }).grep("needle", "**/*.ts")).map(match => match.path).sort();
-    expect(await paths(true)).toEqual([".github/run.ts", "crlf.ts", "node_modules/dep/index.ts", "nul.ts", "src/a.ts", "vendor/v.ts"]);
+    expect(await paths(true)).toEqual([".github/run.ts", "bom.ts", "crlf.ts", "node_modules/dep/index.ts", "nul.ts", "src/a.ts", "vendor/v.ts"]);
     expect(await paths(false)).toEqual(["crlf.ts", "src/a.ts"]);
   });
 });

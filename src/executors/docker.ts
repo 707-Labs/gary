@@ -138,7 +138,8 @@ export class DockerExecutor implements Executor {
       "--line-number",
       "--no-heading",
       "--color=never",
-      ...(this.searchAll ? ["--hidden", "--no-ignore", "--text"] : []),
+      // `--encoding none`: a byte order mark would make ripgrep read the rest as UTF-16.
+      ...(this.searchAll ? ["--hidden", "--no-ignore", "--text", "--encoding", "none"] : []),
       "--glob",
       pathGlob,
       "--glob",

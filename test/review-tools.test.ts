@@ -26,6 +26,14 @@ describe("makeReviewerToolset", () => {
     expect(tools.handlers["finish"]).toBeUndefined();
   });
 
+  it("list_files says when it leaves files out", async () => {
+    const list = async (count: number) => (await makeReviewerToolset({ ...fakeExecutor(), listFiles: async () => Array.from({ length: count }, (_, i) => `f${i}`) }).handlers["list_files"]!.run({ path_glob: "**/*" })).split("\n");
+    expect(await list(200)).toHaveLength(200);
+    const cut = await list(203);
+    expect(cut).toHaveLength(201);
+    expect(cut[200]).toBe("... 3 more; use a narrower pattern");
+  });
+
   it("submit_review with approve captures the review", async () => {
     const tools = makeReviewerToolset(fakeExecutor());
     const result = await tools.handlers["submit_review"]!.run({

@@ -154,7 +154,8 @@ function listFilesTool(executor: Executor): ReviewerToolHandler {
       try {
         const files = await executor.listFiles(path_glob);
         if (files.length === 0) return "(no files)";
-        return files.slice(0, 200).join("\n");
+        const more = files.length > 200 ? `\n... ${files.length - 200} more; use a narrower pattern` : "";
+        return files.slice(0, 200).join("\n") + more;
       } catch (err) {
         return formatError("list_files", err);
       }
