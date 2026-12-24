@@ -13,7 +13,8 @@ import {
   createWorktree,
   ensureBareClone,
   hasCommitsAhead,
-  pushBranch,
+  HistoryRewrittenError,
+  pushFollowUp,
 } from "../git.ts";
 import { log } from "../logger.ts";
 import {
@@ -22,7 +23,7 @@ import {
   loadSkillIndex,
 } from "../skills.ts";
 import type { DB } from "../state/db.ts";
-import { reportBranchMoved } from "./branch-moved.ts";
+import { reportNotPushed } from "./not-pushed.ts";
 import { countActionsSince, setTerminalState } from "../state/queries.ts";
 
 const BASE_BRANCH = "main";
@@ -35,7 +36,8 @@ Rules:
 - If the test itself looks wrong (testing behavior your change broke for legitimate reasons), say so in finish() instead of "fixing" the test to match — voice.md example 12 covers this.
 - If you can't figure out why CI is failing, call finish() with a summary explaining what you tried. Escalation will happen automatically.
 - Run the relevant test or build command locally before committing to confirm your fix.
-- Commit your changes before calling finish.`;
+- Commit your changes before calling finish.
+- Only add commits. Never amend, rebase or reset commits that are already on the branch: other people's work may be in them, and such a push is refused.`;
 
 export interface CiFailureHandlerDeps {
   db: DB;
@@ -195,18 +197,21 @@ export async function runCiFailureHandler(
   const freshUrl = await deps.github.cloneUrl(owner, name);
   deps.assertCanPublish?.();
   try {
-    await pushBranch({
+    await pushFollowUp({
       bareDir,
       freshTokenUrl: freshUrl,
       branch: args.branch,
+      startCommit,
       sourceCommit: commit,
-      expectedRemote: startCommit,
     });
   } catch (err) {
-    if (!(err instanceof BranchMovedError)) throw err;
+    if (!(err instanceof BranchMovedError || err instanceof HistoryRewrittenError)) throw err;
+    await reportNotPushed(deps.linear, args, err);
+    // A failed attempt: the loop comes back only to a run that threw, and hands
+    // the ticket back after maxCiAttempts.
+    if (err instanceof HistoryRewrittenError) throw err;
     // Not a failed attempt: CI runs again on the new head, and a new failure
     // there starts a new run.
-    await reportBranchMoved(deps.linear, args, err);
     return { status: "branch_moved", attempts: attemptsSoFar + 1, summary: loopResult.summary };
   }
 

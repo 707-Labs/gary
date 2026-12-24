@@ -16,7 +16,8 @@ import {
   captureCommit,
   createWorktree,
   ensureBareClone,
-  pushBranch,
+  HistoryRewrittenError,
+  pushFollowUp,
 } from "../git.ts";
 import { log } from "../logger.ts";
 import {
@@ -25,7 +26,7 @@ import {
   loadSkillIndex,
 } from "../skills.ts";
 import type { DB } from "../state/db.ts";
-import { reportBranchMoved } from "./branch-moved.ts";
+import { reportNotPushed } from "./not-pushed.ts";
 import { markPrCommentsResponded } from "../state/queries.ts";
 
 const PR_REVIEW_TASK_INSTRUCTIONS = `A reviewer has left comments on your open PR. Your job: read the comments, decide whether each is a question/discussion or a concrete change request, then respond.
@@ -49,6 +50,7 @@ PUSH a fix only when ALL of these hold:
 
 If you push:
 - Make the smallest change that addresses the comment.
+- Only add commits. Never amend, rebase or reset commits that are already on the branch: other people's work may be in them, and such a push is refused.
 - Run typecheck/tests locally before committing.
 - Commit with a message that references the comment ("address review: <short>").
 - Your finish() summary should be a brief PR comment that points to the new commit and notes what you did. Don't restate the diff — the commit message has it.
@@ -201,18 +203,18 @@ export async function runPrReviewHandler(
     const freshUrl = await deps.github.cloneUrl(owner, name);
     deps.assertCanPublish?.();
     try {
-      await pushBranch({
+      await pushFollowUp({
         bareDir,
         freshTokenUrl: freshUrl,
         branch: args.branch,
+        startCommit: headBefore,
         sourceCommit: headAfter,
-        expectedRemote: headBefore,
       });
     } catch (err) {
       // Fail the action before replying: the reply describes a commit that is
       // not there. The comments stay pending, so the next tick starts again
       // from the branch as it is now.
-      if (err instanceof BranchMovedError) await reportBranchMoved(deps.linear, args, err);
+      if (err instanceof BranchMovedError || err instanceof HistoryRewrittenError) await reportNotPushed(deps.linear, args, err);
       throw err;
     }
   }

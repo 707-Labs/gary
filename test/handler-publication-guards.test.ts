@@ -57,7 +57,7 @@ function makeFixture() {
   restoreAfter(spyOn(git, "createWorktree")).mockImplementation(async (args) => { steps.push(`create ${args.worktreePath}`); });
   restoreAfter(spyOn(git, "hasCommitsAhead")).mockResolvedValue(true);
   restoreAfter(spyOn(git, "captureCommit")).mockImplementation(async () => head);
-  const push = restoreAfter(spyOn(git, "pushBranch")).mockResolvedValue(undefined);
+  const push = restoreAfter(spyOn(git, "pushFollowUp")).mockResolvedValue(undefined);
   const markResponded = restoreAfter(spyOn(queries, "markPrCommentsResponded")).mockImplementation(() => {});
   restoreAfter(spyOn(agent, "runAgentLoop")).mockImplementation(async () => {
     if (agentMakesCommit) head = "after";
@@ -164,8 +164,8 @@ describe("handler publication guards", () => {
     expect(f.steps).toEqual([`release ${path}`, `create ${path}`]);
   });
 
-  for (const kind of ["ci", "review"] as const) it(`pushes the exact commit captured after the ${kind} run, over the one it started from`, async () => {
+  for (const kind of ["ci", "review"] as const) it(`pushes the exact commit captured after the ${kind} run, on top of the one it started from`, async () => {
     await f[kind]();
-    expect(f.push.mock.calls[0]?.[0]).toMatchObject({ bareDir: "/offline/repos/fixture.git", branch: "fixture", sourceCommit: "after", expectedRemote: "before" });
+    expect(f.push.mock.calls[0]?.[0]).toMatchObject({ bareDir: "/offline/repos/fixture.git", branch: "fixture", sourceCommit: "after", startCommit: "before" });
   });
 });

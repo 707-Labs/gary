@@ -504,6 +504,34 @@ export async function pushBranch(args: {
   }
 }
 
+/** The commit to publish leaves out commits that were on the branch when the run started. */
+export class HistoryRewrittenError extends Error {
+  constructor(readonly branch: string, start: string, commit: string) {
+    super(`branch_history_rewritten: ${commit} does not build on ${start}, where ${branch} was when this run started`);
+    this.name = "HistoryRewrittenError";
+  }
+}
+
+/**
+ * Push a follow-up to an open PR. `startCommit` is where the branch was when the
+ * run started, and `sourceCommit` must build on it. The lease in `pushBranch`
+ * cannot see an amend, rebase or reset, because the remote has not moved.
+ */
+export async function pushFollowUp(args: {
+  bareDir: string;
+  freshTokenUrl: string;
+  branch: string;
+  startCommit: string;
+  sourceCommit: string;
+} & DeadlineOptions): Promise<void> {
+  const { startCommit, ...push } = args;
+  const command = ["merge-base", "--is-ancestor", startCommit, args.sourceCommit];
+  const { exitCode, stderr } = await gitRun(command, { ...args, cwd: args.bareDir });
+  if (exitCode === 1) throw new HistoryRewrittenError(args.branch, startCommit, args.sourceCommit);
+  if (exitCode !== 0) throw new Error(`git merge-base failed (exit ${exitCode}): ${stderr.trim()}`);
+  await pushBranch({ ...push, expectedRemote: startCommit });
+}
+
 /** A branch name as a full ref, so a tag of the same name cannot stand in for it. */
 function baseRevision(base: string): string {
   return /^[a-f0-9]{40}$/.test(base) ? base : `refs/heads/${base}`;

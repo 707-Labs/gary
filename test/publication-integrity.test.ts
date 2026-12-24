@@ -486,8 +486,40 @@ describe('nothing in a workspace\'s .git sends host Git elsewhere', () => {
   });
 });
 
+const started = () => { const f = fixture(); git(f.seed, 'push', '-q', 'origin', `main:refs/heads/${BRANCH}`); return f; };
+
+describe('a follow-up only adds to the commits that are already on the branch', () => {
+  /** Each ends with a new commit, so the run looks like it did its job. */
+  const rewrites: Record<string, (workspace: string) => void> = {
+    'amends the last commit': workspace => { write(workspace, { 'fix.txt': 'mine\n' }); git(workspace, 'add', '-A'); git(workspace, 'commit', '-q', '--amend', '--no-edit'); },
+    'resets away someone else\'s commit': workspace => { git(workspace, 'reset', '-q', '--hard', 'HEAD~1'); commit(workspace, { 'fix.txt': 'mine\n' }); },
+  };
+  for (const [name, rewrite] of Object.entries(rewrites)) {
+    test(`a CI fix that ${name} is not pushed, and is tried again from the same branch`, async () => {
+      const f = started(); const theirs = f.pushBranch({ 'theirs.txt': 'theirs\n' });
+      f.steps.push(rewrite);
+      // Thrown, because the loop does not come back to a run that returned.
+      await expect(f.ci()).rejects.toThrow('branch_history_rewritten');
+      expect(f.branchHead()).toBe(theirs); expect(f.linearComments.join('\n')).toContain(BRANCH);
+      f.steps.push(workspace => { commit(workspace, { 'fix.txt': 'mine\n' }); });
+      expect((await f.ci()).status).toBe('fix_pushed');
+      expect(f.published('theirs.txt')).toBe('theirs'); expect(f.published('fix.txt')).toBe('mine'); git(f.remote, 'merge-base', '--is-ancestor', theirs, BRANCH);
+    });
+
+    test(`a review reply that ${name} is not pushed or posted, and the comments stay open`, async () => {
+      const f = started(); const theirs = f.pushBranch({ 'theirs.txt': 'theirs\n' });
+      f.steps.push(rewrite);
+      await expect(f.review()).rejects.toThrow('branch_history_rewritten');
+      expect(f.branchHead()).toBe(theirs); expect(f.prComments).toEqual([]); // No reply claims a fix that is not there.
+      expect([...getRespondedPrCommentIds(f.db, 1)]).toEqual([]); expect(f.linearComments.join('\n')).toContain(BRANCH);
+      f.steps.push(workspace => { commit(workspace, { 'fix.txt': 'mine\n' }); });
+      expect((await f.review()).status).toBe('pushed_and_replied');
+      expect(f.published('theirs.txt')).toBe('theirs'); expect(f.published('fix.txt')).toBe('mine'); git(f.remote, 'merge-base', '--is-ancestor', theirs, BRANCH);
+    });
+  }
+});
+
 describe('a branch that moved during the run is left alone and reported', () => {
-  const started = () => { const f = fixture(); git(f.seed, 'push', '-q', 'origin', `main:refs/heads/${BRANCH}`); return f; };
 
   test('a CI fix does not overwrite a commit pushed meanwhile, and the next run builds on it', async () => {
     const f = started(); let theirs = '';
