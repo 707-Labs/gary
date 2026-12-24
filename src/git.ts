@@ -316,6 +316,12 @@ async function cloneInto(args: WorkspaceArgs, refspecs: readonly string[], start
   await gitMust(["checkout", "--quiet", "-B", args.branch, start], inWorkspace);
 }
 
+/** Every path in `commit`, whatever its ignore files say. */
+export async function listCommit(bareDir: string, commit: string, opts: DeadlineOptions = {}): Promise<string[]> {
+  const listing = await gitMust(["ls-tree", "-r", "-z", "--name-only", commit], { ...opts, cwd: bareDir });
+  return listing.stdout.split("\0").filter(Boolean);
+}
+
 /** Delete a workspace, including directories its container made unreadable. */
 export async function removeTree(path: string): Promise<void> {
   const remove = () => rm(path, { recursive: true, force: true });

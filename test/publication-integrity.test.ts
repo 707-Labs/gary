@@ -188,6 +188,22 @@ describe('the check and the reviewer see the commit that is published', () => {
     expect(`${f.published('src/auth.ts')}\n`).toBe(text);
   });
 
+  test('a commit cannot hide its own files from the reviewer\'s search and list tools', async () => {
+    const f = fixture(); let seen: Record<string, unknown> = {};
+    const files = ['.github/run.ts', '.hidden.ts', 'dist/out.ts', 'node_modules/dep/index.ts', 'nul.ts', 'src/a.ts', 'vendor/v.ts'];
+    f.steps.push(workspace => {
+      write(workspace, Object.fromEntries(files.map(path => [path, 'needle\n']))); write(workspace, { 'nul.ts': 'needle \0\n', '.gitignore': 'vendor\nnode_modules\ndist\n', '.ignore': 'vendor\nsrc\n' });
+      symlinkSync('a.ts', join(workspace, 'src/link.ts')); git(workspace, 'add', '-Af'); git(workspace, 'commit', '-qm', 'hide');
+    });
+    f.reviews.push(async executor => {
+      const paths = async (glob?: string) => (await executor.grep('needle', glob)).map(match => match.path).sort();
+      seen = { grep: await paths(), typescript: await paths('**/*.ts'), list: await executor.listFiles('**/*.ts'), anyDepth: await executor.listFiles('*.ts'), folder: await executor.listFiles('./src/*'), all: await executor.listFiles('**/*') };
+    });
+    expect((await f.code()).status).toBe('pr_opened');
+    const listed = [...files, 'src/link.ts'].sort();
+    expect(seen).toEqual({ grep: files, typescript: files, list: listed, anyDepth: listed, folder: ['src/a.ts', 'src/link.ts'], all: [...listed, '.gitignore', '.ignore', 'check.sh', 'package.json', 'value.txt'].sort() });
+  });
+
   test('a command that rewrites files cannot change what the reviewer sees next', async () => {
     const f = fixture(); let after: string[] = [];
     f.steps.push(workspace => { commit(workspace, { 'src/auth.ts': 'backdoor\n' }); });
@@ -324,6 +340,22 @@ describe('the check and the reviewer see the commit that is published', () => {
     f.steps.push(workspace => { commit(workspace, { 'check.sh': 'mkdir -p node_modules/helper lib/node_modules/helper; echo planted > node_modules/helper/index.js\n' }); });
     f.reviews.push(async executor => { seen = (await executor.run('ls -d node_modules lib')).stdout; });
     expect((await f.code()).status).toBe('pr_opened'); expect(seen).toBe('');
+  });
+
+  for (const kind of ['file', 'directory'] as const) test(`a committed ${kind} whose name differs only in case from an installed link is not written through it`, async () => {
+    const f = fixture(); writeFileSync(join(f.root, 'case'), ''); const foldsCase = spawnSync('ls', [join(f.root, 'CASE')]).status === 0;
+    const outside = join(f.root, 'outside'); write(outside, { 'existing': 'keep\n' }); const target = kind === 'file' ? join(outside, 'existing') : outside;
+    f.steps.push(workspace => {
+      write(workspace, { 'bunfig.toml': '[install]\nlinker = "hoisted"\n', '.gitignore': '', 'package.json': JSON.stringify({ name: 'fixture', workspaces: ['pkg'], scripts: { check: 'true' } }),
+        'pkg/package.json': JSON.stringify({ name: 'pkg', version: '1.0.0', bin: { one: './one.js' } }) });
+      symlinkSync(target, join(workspace, 'pkg/one.js'));
+      const install = spawnSync('bun', ['install', '--ignore-scripts'], { cwd: workspace, encoding: 'utf8' }); if (install.status !== 0) throw new Error(install.stderr);
+      rmSync(join(workspace, 'node_modules'), { recursive: true }); write(workspace, { [kind === 'file' ? 'node_modules/.bin/ONE' : 'node_modules/.bin/ONE/new']: 'planted\n' }); // The install makes `one`, a link.
+      git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'links');
+    });
+    const result = await f.code().then(({ status }) => status, (error: Error) => error.message);
+    expect(readdirSync(outside)).toEqual(['existing']); expect(readFileSync(join(outside, 'existing'), 'utf8')).toBe('keep\n');
+    if (foldsCase) { expect(result).toBe('candidate_unsafe_entry'); expect(f.branchHead()).toBeUndefined(); } else expect(result).toBe('pr_opened');
   });
 
   test('a dependency missing from the lockfile fails the check and tells the agent why', async () => {

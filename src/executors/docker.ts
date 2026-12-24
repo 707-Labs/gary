@@ -15,6 +15,8 @@ export interface DockerExecutorOptions {
   cleanupGuard?: ExecutorCleanupGuard;
   image: string;
   readOnly?: boolean;
+  /** See WorkspaceExecutorOptions. */
+  searchAll?: boolean;
   networkMode?: "none" | "bridge";
   cpus?: string;
   memory?: string;
@@ -44,6 +46,7 @@ export class DockerExecutor implements Executor {
   readonly workspaceRoot: string;
   private readonly image: string;
   private readonly readOnly: boolean;
+  private readonly searchAll: boolean;
   private readonly networkMode: "none" | "bridge";
   private readonly cpus: string;
   private readonly memory: string;
@@ -65,6 +68,7 @@ export class DockerExecutor implements Executor {
     this.cleanupGuard = opts.cleanupGuard ?? new ExecutorCleanupGuard();
     this.image = opts.image;
     this.readOnly = opts.readOnly ?? false;
+    this.searchAll = opts.searchAll ?? false;
     this.networkMode = opts.networkMode ?? "none";
     if (opts.storybookScratch !== undefined && (opts.storybookScratch !== true
         || this.readOnly || this.networkMode !== "none")) {
@@ -134,12 +138,12 @@ export class DockerExecutor implements Executor {
       "--line-number",
       "--no-heading",
       "--color=never",
+      ...(this.searchAll ? ["--hidden", "--no-ignore", "--text"] : []),
       "--glob",
       pathGlob,
       "--glob",
       "!.git/**",
-      "--glob",
-      "!node_modules/**",
+      ...(this.searchAll ? [] : ["--glob", "!node_modules/**"]),
       "--regexp",
       pattern,
       ".",
@@ -148,7 +152,7 @@ export class DockerExecutor implements Executor {
     if (result.exitCode !== 0) throw invocationError("grep", result);
     const matches: GrepMatch[] = [];
     for (const raw of result.stdout.split("\n")) {
-      const match = raw.match(/^(?:\.\/)?(.*?):(\d+):(.*)$/);
+      const match = raw.match(/^(?:\.\/)?(.*?):(\d+):(.*)$/s); // `s`: a line may contain or end in \r.
       if (!match?.[1] || !match[2]) continue;
       matches.push({ path: match[1], line: Number(match[2]), text: match[3] ?? "" });
     }

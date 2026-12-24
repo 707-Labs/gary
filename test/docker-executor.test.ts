@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { createDeadline } from "../src/deadline.ts";
 import { bindExecutorDeadline, type ExecResult, type Executor } from "../src/executors/index.ts";
 import { DockerExecutor } from "../src/executors/docker.ts";
@@ -140,4 +140,24 @@ console.log(JSON.stringify({ node: process.versions.node, bun: process.versions.
     expectCommandSucceeded(remaining);
     expect(remaining.stdout.trim()).toBe("");
   }, 15_000);
+});
+
+describe.skipIf(!Bun.which("rg"))("DockerExecutor search arguments, run by a local ripgrep", () => {
+  let workspace = "", dockerBinary = "";
+  beforeAll(async () => {
+    const root = await mkdtemp(join(tmpdir(), "gary-search-"));
+    workspace = join(root, "workspace"); dockerBinary = join(root, "docker");
+    // Stands in for `docker run ... rg <args>`: the same arguments, started in the workspace.
+    await writeFile(dockerBinary, `#!/bin/bash\n[ "$1" = run ] || exit 0\nwhile [ $# -gt 0 ] && [ "$1" != rg ]; do shift; done\ncd '${workspace}' && exec "$@"\n`, { mode: 0o755 });
+    for (const [path, text] of Object.entries({ ".ignore": "vendor\n", ".github/run.ts": "needle\n", "crlf.ts": "needle\r\n", "node_modules/dep/index.ts": "needle\n", "nul.ts": "needle \0\n", "src/a.ts": "needle\n", "vendor/v.ts": "needle\n", ".git/config.ts": "needle\n" })) {
+      await mkdir(dirname(join(workspace, path)), { recursive: true }); await writeFile(join(workspace, path), text);
+    }
+  });
+  afterAll(async () => { await rm(dirname(workspace), { recursive: true, force: true }); });
+
+  it("searches everything but .git when asked to, and skips ignored files otherwise", async () => {
+    const paths = async (searchAll: boolean) => (await new DockerExecutor(workspace, { image: "none", dockerBinary, readOnly: true, searchAll }).grep("needle", "**/*.ts")).map(match => match.path).sort();
+    expect(await paths(true)).toEqual([".github/run.ts", "crlf.ts", "node_modules/dep/index.ts", "nul.ts", "src/a.ts", "vendor/v.ts"]);
+    expect(await paths(false)).toEqual(["crlf.ts", "src/a.ts"]);
+  });
 });

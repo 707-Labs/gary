@@ -19,6 +19,8 @@ export interface WorkspaceExecutorOptions {
   /** Shared host action fence; never supplied by task/model arguments. */
   cleanupGuard?: ExecutorCleanupGuard;
   readOnly?: boolean;
+  /** `grep` skips nothing but `.git`: no ignore files, hidden files, dependencies or files with NUL bytes. */
+  searchAll?: boolean;
   profile?: WorkspaceExecutorProfile;
 }
 
@@ -43,7 +45,7 @@ export function createWorkspaceExecutor(
   if (opts.profile && (mode !== "docker" || opts.readOnly === true)) {
     throw new Error("fixed_executor_profile_requires_writable_offline_docker");
   }
-  if (mode === "local") return new LocalExecutor(workspaceRoot);
+  if (mode === "local") return new LocalExecutor(workspaceRoot, { searchAll: opts.searchAll ?? false });
   const network = process.env.GARY_EXECUTOR_NETWORK?.trim() || "none";
   if (network !== "none" && network !== "bridge") {
     throw new Error(`GARY_EXECUTOR_NETWORK must be none or bridge, got ${network}`);
@@ -56,6 +58,7 @@ export function createWorkspaceExecutor(
     ...(opts.cleanupGuard ? { cleanupGuard: opts.cleanupGuard } : {}),
     image: opts.profile?.image ?? (process.env.GARY_EXECUTOR_IMAGE?.trim() || "gary-executor:ubuntu24.04"),
     readOnly: opts.readOnly ?? false,
+    searchAll: opts.searchAll ?? false,
     networkMode: network,
     cpus: opts.profile ? opts.profile.cpus : (process.env.GARY_EXECUTOR_CPUS?.trim() || "4"),
     memory: opts.profile ? opts.profile.memory : (process.env.GARY_EXECUTOR_MEMORY?.trim() || "12g"),

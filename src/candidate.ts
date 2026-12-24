@@ -5,8 +5,8 @@
  * gets published, by accident or on purpose.
  *
  * Three directories sit next to the agent's workspace. `.source` holds the
- * commit and nothing ever runs in it; the reviewer's read, search and list tools
- * use it. `.deps` holds the node_modules directories the install made, copied
+ * commit and nothing ever runs in it; the reviewer's read and search tools use
+ * it, and the list tool reads the commit itself. `.deps` holds the node_modules directories the install made, copied
  * before any of the project's code ran. `.run` is where commands run. It is made
  * equal to the other two before every command, so what one command changes
  * cannot mislead the next.
@@ -17,7 +17,7 @@ import { join, relative, resolve } from "node:path";
 import type { ExecutorCleanupGuard } from "./executors/cleanup-guard.ts";
 import { createWorkspaceExecutor, releaseWorkspace, type WorkspaceExecutorProfile } from "./executors/factory.ts";
 import { bindExecutorDeadline, type Executor } from "./executors/index.ts";
-import { checkOutCommit, removeTree } from "./git.ts";
+import { checkOutCommit, listCommit, removeTree } from "./git.ts";
 import type { DeadlineOptions } from "./deadline.ts";
 
 /** The documented offline install (docker/executor/README.md). TMPDIR may be inside node_modules, which a new checkout does not have. */
@@ -52,10 +52,11 @@ export async function openCandidate(options: CandidateOptions, commit: string): 
   const { source, deps, run } = directories(options.worktreePath);
   for (const path of [source, run]) await releaseWorkspace(path, options);
   await checkOutCommit({ ...options, worktreePath: source, commit });
+  const paths = await listCommit(options.bareDir, commit, options);
   for (const path of [deps, run]) { await removeTree(path); await mkdir(path); }
   const written: Written = new Map();
   // A fixed profile has no read-only form. Reading runs only `cat` and `rg`, never the project's code.
-  const reader = bindExecutorDeadline(createWorkspaceExecutor(source, { cleanupGuard, ...(profile ? { profile } : { readOnly: true }) }), options);
+  const reader = bindExecutorDeadline(createWorkspaceExecutor(source, { cleanupGuard, searchAll: true, ...(profile ? { profile } : { readOnly: true }) }), options);
   const runner = bindExecutorDeadline(createWorkspaceExecutor(run, { cleanupGuard, ...(profile ? { profile } : {}) }), options);
   return {
     commit,
@@ -69,7 +70,11 @@ export async function openCandidate(options: CandidateOptions, commit: string): 
     executor: {
       workspaceRoot: run,
       readFile: (path, opts) => reader.readFile(relative(run, resolve(run, path)), opts),
-      listFiles: reader.listFiles,
+      listFiles: async (pattern) => {
+        // Like ripgrep, which the agent's tool uses: a pattern without a slash matches at any depth.
+        const glob = new Bun.Glob(pattern.includes("/") ? pattern.replace(/^\.?\/+/, "") : `**/${pattern}`);
+        return paths.filter(path => glob.match(path)).sort();
+      },
       grep: reader.grep,
       writeFile: async () => { throw new Error("candidate_is_read_only"); },
       run: async (command, opts) => {
@@ -105,7 +110,8 @@ function stampOf(path: string): string {
  * Make `target` hold exactly what the `sources` hold together; the first wins
  * where two have the same name. Everything in `target` is untrusted: an entry
  * is kept only if nothing touched it, and deleted before it is replaced, so no
- * link left there is ever followed.
+ * link left there is ever followed. Where the disk ignores case, two names from
+ * different sources can mean the same file; that fails, see copyEntry.
  */
 async function restore(sources: readonly string[], target: string, written: Written): Promise<void> {
   await chmod(target, 0o755);
@@ -126,7 +132,7 @@ async function restore(sources: readonly string[], target: string, written: Writ
   for (const [name, { entry, from }] of wanted) {
     const path = join(target, name);
     if (entry.isDirectory()) {
-      if (!kept.has(name)) await mkdir(path);
+      if (!kept.has(name)) await create(mkdir(path));
       await restore(from, path, written);
     } else if (!kept.has(name)) {
       await copyEntry(entry, from[0]!, path);
@@ -151,10 +157,17 @@ async function copyDependencies(from: string, to: string, written: Written, insi
   }
 }
 
+/** Only ever creates `to`. Writing to something that exists could follow a link to anywhere on the host. */
 async function copyEntry(entry: Dirent, from: string, to: string): Promise<void> {
-  if (entry.isSymbolicLink()) await symlink(await readlink(from), to);
-  else if (entry.isFile()) await copyFile(from, to, constants.COPYFILE_FICLONE);
+  if (entry.isSymbolicLink()) await create(symlink(await readlink(from), to));
+  else if (entry.isFile()) await create(copyFile(from, to, constants.COPYFILE_FICLONE | constants.COPYFILE_EXCL));
   else throw new Error("candidate_unsafe_entry");
+}
+
+async function create(creation: Promise<void>): Promise<void> {
+  try { await creation; } catch (cause) {
+    throw (cause as NodeJS.ErrnoException).code === "EEXIST" ? new Error("candidate_unsafe_entry", { cause }) : cause;
+  }
 }
 
 /**

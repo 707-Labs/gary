@@ -21,7 +21,8 @@ export class WorkspaceBoundaryError extends Error {
 export class LocalExecutor implements Executor {
   readonly workspaceRoot: string;
 
-  constructor(workspaceRoot: string) {
+  /** `searchAll`: see WorkspaceExecutorOptions. */
+  constructor(workspaceRoot: string, private readonly opts: { readonly searchAll?: boolean } = {}) {
     if (!isAbsolute(workspaceRoot)) {
       throw new Error(
         `LocalExecutor workspaceRoot must be absolute, got ${workspaceRoot}`,
@@ -45,13 +46,17 @@ export class LocalExecutor implements Executor {
   }
 
   async listFiles(pattern: string, opts: DeadlineOptions = {}): Promise<string[]> {
+    return await this.scan(pattern, false, opts);
+  }
+
+  private async scan(pattern: string, dot: boolean, opts: DeadlineOptions): Promise<string[]> {
     throwIfExpired(opts);
     const glob = new Bun.Glob(pattern);
     const out: string[] = [];
     for await (const match of glob.scan({
       cwd: this.workspaceRoot,
       onlyFiles: true,
-      dot: false,
+      dot,
     })) {
       throwIfExpired(opts);
       out.push(match);
@@ -63,8 +68,9 @@ export class LocalExecutor implements Executor {
     throwIfExpired(opts);
     const re = new RegExp(pattern);
     const matches: GrepMatch[] = [];
-    const files = await this.listFiles(pathGlob, opts);
-    const skip = new Set([".git", "node_modules", ".gary", "dist"]);
+    const searchAll = this.opts.searchAll ?? false;
+    const files = await this.scan(pathGlob, searchAll, opts);
+    const skip = new Set(searchAll ? [".git"] : [".git", "node_modules", ".gary", "dist"]);
     for (const rel of files) {
       throwIfExpired(opts);
       const top = rel.split(sep)[0];
