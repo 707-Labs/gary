@@ -325,7 +325,7 @@ function makeFixture() {
   const commitLog = restoreAfter(spyOn(git, "getCommitLog")).mockResolvedValue("abc123 fixture change");
   const uncommitted = restoreAfter(spyOn(candidates, "listUncommitted")).mockResolvedValue([]);
   // The real checkout is tested in publication-integrity.test.ts.
-  const candidate = restoreAfter(spyOn(candidates, "openCandidate")).mockImplementation(async (options, commit) => ({ commit, installCommand: null,
+  const candidate = restoreAfter(spyOn(candidates, "openCandidate")).mockImplementation(async (options, commit) => ({ commit, installCommand: null, keepDependencies: async () => {},
     executor: bindExecutorDeadline(executorFactory.createWorkspaceExecutor(`${options.worktreePath}.run`, { cleanupGuard: options.cleanupGuard, ...(options.profile ? { profile: options.profile } : {}) }), options) }));
   const discard = restoreAfter(spyOn(candidates, "discardCandidate")).mockResolvedValue(undefined);
   const remoteBranch = restoreAfter(spyOn(git, "getRemoteBranch")).mockResolvedValue(null);
@@ -960,15 +960,15 @@ describe('CODE host-selected stacked base', () => {
   });
 
   it('installs the dependencies the commit asks for before its check, and never checks without them', async () => {
-    const open = f.candidate.getMockImplementation()!;
-    f.candidate.mockImplementation(async (options, commit) => ({ ...await open(options, commit), installCommand: 'fixture install' }));
+    const open = f.candidate.getMockImplementation()!, keep = mock(async () => { expect(f.run).toHaveBeenCalledTimes(1); }); // Before any project code runs.
+    f.candidate.mockImplementation(async (options, commit) => ({ ...await open(options, commit), installCommand: 'fixture install', keepDependencies: keep }));
     expect((await f.invoke()).status).toBe('pr_opened');
-    expect(f.run.mock.calls.map(([command]) => command)).toEqual(['fixture install', 'bun run check']);
-    f.run.mockClear(); f.push.mockClear();
+    expect(f.run.mock.calls.map(([command]) => command)).toEqual(['fixture install', 'bun run check']); expect(keep).toHaveBeenCalledTimes(1);
+    f.run.mockClear(); f.push.mockClear(); keep.mockClear();
     f.run.mockImplementation(async command => checkResult(command === 'fixture install' ? 1 : 0));
     expect((await f.invoke()).status).toBe('check_failed');
     expect(f.run.mock.calls.map(([command]) => command)).toEqual(['fixture install', 'fixture install']); // The second is after the fix-up.
-    expect(f.primary.mock.calls.at(-1)?.[0].task).toContain('$ fixture install');
+    expect(f.primary.mock.calls.at(-1)?.[0].task).toContain('$ fixture install'); expect(keep).not.toHaveBeenCalled();
     expect(f.push).not.toHaveBeenCalled();
   });
 

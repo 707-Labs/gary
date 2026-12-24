@@ -383,6 +383,7 @@ async function checkCandidate(deps: CodeHandlerDeps, candidate: Candidate): Prom
     if (install.exitCode !== 0 || install.timedOut) {
       return { ...install, exitCode: install.exitCode || 1, stdout: `$ ${installCommand}\n${install.stdout}` };
     }
+    await candidate.keepDependencies();
   }
   return await runRequiredCheck(deps, executor);
 }

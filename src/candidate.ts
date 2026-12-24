@@ -4,13 +4,14 @@
  * this, because its working files and its .git can differ from the commit that
  * gets published, by accident or on purpose.
  *
- * Two directories sit next to the agent's workspace. `.source` holds the commit
- * and nothing ever runs in it; the reviewer's read, search and list tools use
- * it. `.run` is where commands run. It is made equal to `.source` before every
- * command, so what one command changes cannot mislead the next. Installed
- * dependencies are the one thing that stays, since they are not in the commit.
+ * Three directories sit next to the agent's workspace. `.source` holds the
+ * commit and nothing ever runs in it; the reviewer's read, search and list tools
+ * use it. `.deps` holds the node_modules directories the install made, copied
+ * before any of the project's code ran. `.run` is where commands run. It is made
+ * equal to the other two before every command, so what one command changes
+ * cannot mislead the next.
  */
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, type Dirent } from "node:fs";
 import { chmod, constants, copyFile, mkdir, readdir, readlink, symlink } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { ExecutorCleanupGuard } from "./executors/cleanup-guard.ts";
@@ -37,26 +38,34 @@ export interface CandidateOptions extends DeadlineOptions {
 export interface Candidate {
   readonly commit: string;
   readonly executor: Executor;
-  /** Run this once before anything that needs dependencies. Null if the commit has no lockfile. */
+  /** Run this once, before anything that needs dependencies. Null if the commit has no lockfile. */
   readonly installCommand: string | null;
+  /** Give every later command the node_modules directories the last one left. Call this right after the install. */
+  keepDependencies(): Promise<void>;
 }
 
-const directories = (worktreePath: string) => ({ source: `${worktreePath}.source`, run: `${worktreePath}.run` });
+const directories = (worktreePath: string) => ({ source: `${worktreePath}.source`, deps: `${worktreePath}.deps`, run: `${worktreePath}.run` });
 
 /** Replaces the previous candidate of the same workspace. */
 export async function openCandidate(options: CandidateOptions, commit: string): Promise<Candidate> {
   const { cleanupGuard, profile } = options;
-  const { source, run } = directories(options.worktreePath);
+  const { source, deps, run } = directories(options.worktreePath);
   for (const path of [source, run]) await releaseWorkspace(path, options);
   await checkOutCommit({ ...options, worktreePath: source, commit });
-  await removeTree(run);
-  await mkdir(run);
+  for (const path of [deps, run]) { await removeTree(path); await mkdir(path); }
+  const written: Written = new Map();
   // A fixed profile has no read-only form. Reading runs only `cat` and `rg`, never the project's code.
   const reader = bindExecutorDeadline(createWorkspaceExecutor(source, { cleanupGuard, ...(profile ? { profile } : { readOnly: true }) }), options);
   const runner = bindExecutorDeadline(createWorkspaceExecutor(run, { cleanupGuard, ...(profile ? { profile } : {}) }), options);
   return {
     commit,
     installCommand: ["bun.lock", "bun.lockb"].some(name => existsSync(join(source, name))) ? INSTALL_COMMAND : null,
+    keepDependencies: async () => {
+      cleanupGuard.assertSafe();
+      await removeTree(deps);
+      await mkdir(deps);
+      await copyDependencies(run, deps, written);
+    },
     executor: {
       workspaceRoot: run,
       readFile: (path, opts) => reader.readFile(relative(run, resolve(run, path)), opts),
@@ -66,8 +75,7 @@ export async function openCandidate(options: CandidateOptions, commit: string): 
       run: async (command, opts) => {
         // The host must not write where a container may still be running.
         cleanupGuard.assertSafe();
-        await removeTree(join(run, ".git"));
-        await restore(source, run);
+        await restore([source, deps], run, written);
         return await runner.run(command, opts);
       },
     },
@@ -80,25 +88,73 @@ export async function discardCandidate(worktreePath: string, cleanupGuard: Execu
   for (const path of Object.values(directories(worktreePath))) await removeTree(path);
 }
 
+/** What each file in `.run` looked like right after the host wrote it or accepted it from the install. */
+type Written = Map<string, string>;
+
 /**
- * Make `target` hold what `source` holds, plus any node_modules directory the
- * commit does not have. Everything else in `target` is untrusted: an entry is
- * deleted before it is replaced, so no link left there is ever followed.
+ * Differs after any change to a file. A program can set a file's size and
+ * modification time back, but not its change time (ctime), and a file moved here
+ * from elsewhere has another inode.
  */
-async function restore(source: string, target: string): Promise<void> {
+function stampOf(path: string): string {
+  const { ino, ctimeNs, size, mode } = lstatSync(path, { bigint: true });
+  return `${ino}:${ctimeNs}:${size}:${mode}`;
+}
+
+/**
+ * Make `target` hold exactly what the `sources` hold together; the first wins
+ * where two have the same name. Everything in `target` is untrusted: an entry
+ * is kept only if nothing touched it, and deleted before it is replaced, so no
+ * link left there is ever followed.
+ */
+async function restore(sources: readonly string[], target: string, written: Written): Promise<void> {
   await chmod(target, 0o755);
-  const wanted = new Map((await readdir(source, { withFileTypes: true })).map(entry => [entry.name, entry]));
+  const wanted = new Map<string, { entry: Dirent; from: string[] }>();
+  for (const source of sources) {
+    for (const entry of await readdir(source, { withFileTypes: true })) {
+      const known = wanted.get(entry.name);
+      if (!known) wanted.set(entry.name, { entry, from: [join(source, entry.name)] });
+      else if (known.entry.isDirectory() && entry.isDirectory()) known.from.push(join(source, entry.name));
+    }
+  }
+  const kept = new Set<string>();
   for (const entry of await readdir(target, { withFileTypes: true })) {
-    const match = wanted.get(entry.name);
-    if (entry.isDirectory() && (match ? match.isDirectory() : entry.name === "node_modules")) continue;
-    await removeTree(join(target, entry.name));
+    const path = join(target, entry.name), match = wanted.get(entry.name);
+    if (match && (match.entry.isDirectory() ? entry.isDirectory() : written.get(path) === stampOf(path))) kept.add(entry.name);
+    else await removeTree(path);
   }
-  for (const [name, entry] of wanted) {
-    const from = join(source, name), to = join(target, name);
-    if (entry.isDirectory()) { await mkdir(to, { recursive: true }); await restore(from, to); }
-    else if (entry.isSymbolicLink()) await symlink(await readlink(from), to);
-    else await copyFile(from, to, constants.COPYFILE_FICLONE);
+  for (const [name, { entry, from }] of wanted) {
+    const path = join(target, name);
+    if (entry.isDirectory()) {
+      if (!kept.has(name)) await mkdir(path);
+      await restore(from, path, written);
+    } else if (!kept.has(name)) {
+      await copyEntry(entry, from[0]!, path);
+      written.set(path, stampOf(path));
+    }
   }
+}
+
+/** Copy the node_modules directories in `from` to the same places in `to`. No project code has run in `from`. */
+async function copyDependencies(from: string, to: string, written: Written, inside = false): Promise<void> {
+  const entries = await readdir(from, { withFileTypes: true });
+  // Tens of thousands of small files, so not one at a time.
+  if (inside) await Promise.all(entries.filter(entry => !entry.isDirectory()).map(async entry => {
+    const path = join(from, entry.name);
+    await copyEntry(entry, path, join(to, entry.name));
+    written.set(path, stampOf(path));
+  }));
+  for (const entry of entries.filter(entry => entry.isDirectory())) {
+    const found = inside || entry.name === "node_modules", copy = join(to, entry.name);
+    if (found) await mkdir(copy, { recursive: true });
+    await copyDependencies(join(from, entry.name), copy, written, found);
+  }
+}
+
+async function copyEntry(entry: Dirent, from: string, to: string): Promise<void> {
+  if (entry.isSymbolicLink()) await symlink(await readlink(from), to);
+  else if (entry.isFile()) await copyFile(from, to, constants.COPYFILE_FICLONE);
+  else throw new Error("candidate_unsafe_entry");
 }
 
 /**

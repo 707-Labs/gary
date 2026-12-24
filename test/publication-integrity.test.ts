@@ -297,6 +297,35 @@ describe('the check and the reviewer see the commit that is published', () => {
     expect((await f.code()).status).toBe('pr_opened'); expect(seen).toBe('locked\n');
   });
 
+  test('no command can change the dependencies the next one gets', async () => {
+    const f = fixture(); const seen: string[] = []; const look = 'cat node_modules/*/index.js; ls -a node_modules src; cat src/node_modules/x/index.js';
+    // Same size and date as before, because that is what a cheap comparison would look at.
+    const tamper = (text: string) => ['set -e', `printf '${text}' > node_modules/one/new`, 'touch -r node_modules/one/index.js node_modules/one/new', 'cat node_modules/one/new > node_modules/one/index.js',
+      'touch -r node_modules/one/new node_modules/one/index.js', 'rm node_modules/one/new', 'mkdir -p node_modules/planted src/node_modules/x', 'echo planted > node_modules/planted/index.js', 'echo planted > src/node_modules/x/index.js'].join('\n');
+    f.steps.push(workspace => {
+      for (const [name, text] of [['one', 'locked-1\n'], ['two', 'locked-2\n'], ['three', 'locked-3\n']]) write(workspace, { [`deps/${name}/package.json`]: JSON.stringify({ name, version: '1.0.0' }), [`deps/${name}/index.js`]: text! });
+      write(workspace, { 'src/a.ts': 'mine\n', 'check.sh': `${tamper('planted-\\n')}\n`, 'package.json': JSON.stringify({ name: 'fixture', scripts: { check: 'sh check.sh' }, dependencies: { one: 'file:./deps/one', two: 'file:./deps/two', three: 'file:./deps/three' } }) });
+      const install = spawnSync('bun', ['install', '--ignore-scripts'], { cwd: workspace, encoding: 'utf8' }); if (install.status !== 0) throw new Error(install.stderr);
+      git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'use deps');
+    });
+    f.reviews.push(async executor => {
+      for (const command of ['true', tamper('planted+\\n'), 'mv node_modules/two x; mv node_modules/three node_modules/two; mv x node_modules/three', 'rm -rf node_modules/one; ln -s two node_modules/one', 'rm -rf node_modules']) {
+        await executor.run(command); seen.push((await executor.run(look)).stdout);
+      }
+    });
+    expect((await f.code()).status).toBe('pr_opened');
+    const listing = (text: string) => text.split('\n').filter(line => !line.startsWith('.')); // Bun may keep a hidden lockfile of its own.
+    for (const text of seen) expect(listing(text)).toEqual(['locked-1', 'locked-3', 'locked-2', 'node_modules:', 'one', 'three', 'two', '', 'src:', 'a.ts', '']);
+    expect(seen).toHaveLength(5); expect(new Set(seen).size).toBe(1);
+  }, 30_000);
+
+  test('a node_modules directory the check makes in a project without a lockfile is gone afterwards', async () => {
+    const f = fixture(); let seen = '';
+    f.steps.push(workspace => { commit(workspace, { 'check.sh': 'mkdir -p node_modules/helper lib/node_modules/helper; echo planted > node_modules/helper/index.js\n' }); });
+    f.reviews.push(async executor => { seen = (await executor.run('ls -d node_modules lib')).stdout; });
+    expect((await f.code()).status).toBe('pr_opened'); expect(seen).toBe('');
+  });
+
   test('a dependency missing from the lockfile fails the check and tells the agent why', async () => {
     const f = fixture();
     f.steps.push(workspace => { commit(workspace, { 'bun.lock': '{ "lockfileVersion": 1, "workspaces": { "": { "name": "fixture" } }, "packages": {} }\n',
