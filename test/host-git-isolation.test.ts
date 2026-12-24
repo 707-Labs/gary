@@ -317,9 +317,9 @@ describe('host Git and a hostile workspace', () => {
     expect(git(b.remote, ['rev-list', '--count', `main..${BRANCH}`])).toBe('1'); expect(git(b.remote, ['diff', `main...${BRANCH}`])).toBe(reviewed.trim());
     const merged = git(b.remote, ['merge-tree', '--write-tree', '-X', 'ours', 'main', BRANCH]); expect(git(b.remote, ['show', `${merged}:auth.ts`])).toBe(fix.trim()); expect(git(b.remote, ['ls-tree', '--name-only', merged])).not.toContain('evil');
   });
-  test('keeps an honest single commit as it is, and lists the titles of several', async () => {
+  test('writes the published commit itself: one title as it is, several as a list', async () => {
     const b = await box(), squash = async () => { const commit = await captureCommit({ bareDir: b.host, worktreePath: b.worktree, branch: BRANCH }); return { commit, squashed: await squashReviewed({ bareDir: b.host, base: 'main', commit }) }; };
-    const one = await squash(); expect(one.squashed).toBe(one.commit);
+    const one = await squash(); expect(git(b.host, ['log', '-1', '--format=%an|%T|%B', one.squashed])).toBe(`${AUTHOR.authorName}|${git(b.host, ['rev-parse', `${one.commit}^{tree}`])}|honest change`);
     commitFile(b.worktree, 'note.txt', 'a\n', 'second'); commitFile(b.worktree, 'note.txt', 'b\n', 'third'); const { squashed } = await squash();
     expect(git(b.host, ['log', '-1', '--format=%an|%B', squashed])).toBe(`${AUTHOR.authorName}|honest change\n\n* second\n* third`);
   });

@@ -171,6 +171,59 @@ describe("runReviewer", () => {
     expect(row!.verdict).toBe("failed");
   });
 
+  describe("a diff too long for one message", () => {
+    const call = (name: string, input: unknown) => ({ type: "tool_use" as const, id: `${name}-${JSON.stringify(input)}`, name, input });
+    const submit = (approveTurn().content[0] as Anthropic.ToolUseBlock).input;
+    const turn = (...calls: ReturnType<typeof call>[]) => (): Anthropic.Message => ({ ...approveTurn(), content: calls } as Anthropic.Message);
+    const long = `diff --git a/a.ts b/a.ts\n${"+const ordinary = 1;\n".repeat(3500)}diff --git a/z.ts b/z.ts\n+LAST_FILE\n`;
+    /** Runs the reviewer and returns what each model call was sent. */
+    const review = async (diff: string, turns: Array<() => Anthropic.Message>) => {
+      const sent: string[] = [], tools: string[][] = []; const glm = fakeGlm(turns), next = glm.createMessage.bind(glm);
+      glm.createMessage = async (args, budget) => {
+        sent.push(JSON.stringify(args.messages)); tools.push((args.tools ?? []).map(tool => (tool as { name: string }).name)); return next(args, budget);
+      };
+      const result = await runReviewer({ db, glm, executor: fakeExecutor(), ticket: { identifier: "ERT-1", title: "t", description: null },
+        issueLinearId: "issue-1", fingerprint: "fp-1", round: 1, diff, runLog: [], precheckFindings: [], previousFindings: [],
+        worktreePath: "/tmp/wt", iterationCap: turns.length, timeoutMs: 60_000 });
+      return { result, sent, tools };
+    };
+
+    it("cannot be approved before the reviewer was sent all of it", async () => {
+      const { result, sent } = await review(long, [
+        turn(call("submit_review", submit)),
+        // Asking for the rest and approving in one turn is approving unseen.
+        turn(call("read_diff", { part: 2 }), call("read_diff", { part: 3 }), call("submit_review", submit)),
+        turn(call("submit_review", submit)),
+      ]);
+      expect(sent).toHaveLength(3); expect(result.kind).toBe("verdict");
+      expect(sent[0]).toContain("part 1 of 3"); expect(sent[0]).not.toContain("LAST_FILE");
+      expect(sent[1]).toContain("not read part 2, 3 of the diff"); expect(sent[2]).toContain("LAST_FILE");
+      expect(sent[2]!.split("+const ordinary = 1;")).toHaveLength(3501);
+    });
+
+    it("is not approved when the reviewer never reads the rest", async () => {
+      const { result } = await review(long, [turn(call("submit_review", submit)), turn(call("submit_review", submit))]);
+      expect(result).toEqual({ kind: "failed", reason: "iteration_cap" });
+    });
+
+    it("can be rejected from the first part", async () => {
+      const { result, sent } = await review(long, [changesNeededTurn]);
+      expect(sent).toHaveLength(1); expect(result).toMatchObject({ kind: "verdict", review: { verdict: "changes_needed" } });
+    });
+
+    it("loses nothing when single lines are longer than a part", async () => {
+      const lines = `+${"a".repeat(29_998)}\u{1F600}${"b".repeat(50_000)}\n+END\n`;
+      const { result, sent } = await review(lines, [turn(...[2, 3, 4].map(part => call("read_diff", { part }))), turn(call("submit_review", submit))]);
+      expect(result.kind).toBe("verdict"); expect(sent[1]).toContain("+END"); expect(sent[1]).toContain("\u{1F600}");
+      expect(sent[1]!.match(/a{100,}/g)!.join("")).toHaveLength(29_998); expect(sent[1]!.match(/b{100,}/g)!.join("")).toHaveLength(50_000);
+    });
+
+    it("changes nothing for a short diff", async () => {
+      const { result, sent, tools } = await review("+short\n", [approveTurn]);
+      expect(result.kind).toBe("verdict"); expect(tools[0]).not.toContain("read_diff"); expect(sent[0]).not.toContain("part 1");
+    });
+  });
+
   it("returns kind=failed when the agent doesn't call submit_review", async () => {
     const noSubmitTurn = (): Anthropic.Message => ({
       id: "m", type: "message", role: "assistant", model: "fake",

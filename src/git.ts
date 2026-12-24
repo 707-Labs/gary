@@ -92,6 +92,8 @@ export async function gitRun(
       const child = spawn("git", [...args], {
         cwd: opts.cwd,
         env,
+        // No command here takes input. With an empty message, commit-tree would wait for it.
+        stdio: ["ignore", "pipe", "pipe"],
         // Git may start ssh, credential helpers, or hooks. A separate process
         // group lets cancellation terminate those children along with git.
         detached: process.platform !== "win32",
@@ -390,6 +392,9 @@ export async function captureCommit(args: {
  * this instead of `commit`, because a history can hold more than its diff shows:
  * a merge that hides a side branch, or a revert of something `base` already has.
  * Such content comes back when anyone rebases or merges the branch.
+ *
+ * The host writes this commit even when the agent made only one: it is in
+ * Gary's name and keeps nothing of the agent's messages but their titles.
  */
 export async function squashReviewed(args: {
   bareDir: string;
@@ -400,11 +405,13 @@ export async function squashReviewed(args: {
   const { base, commit } = args;
   const inHost = { ...args, cwd: args.bareDir };
   const start = (await gitMust(["merge-base", baseRevision(base), commit], inHost)).stdout.trim();
-  const parents = (await gitMust(["rev-list", "--parents", "--max-count=1", commit], inHost)).stdout.trim().split(" ").slice(1);
-  if (parents.length === 1 && parents[0] === start) return commit;
-  const [title, ...rest] = (await gitMust(["log", "--reverse", "--format=%s", `${start}..${commit}`], inHost)).stdout.trim().split("\n");
+  const titles = (await gitMust(["log", "--reverse", "--format=%s", `${start}..${commit}`], inHost)).stdout.trim();
+  const [title, ...rest] = titles.replace(SKIP_CI, "($1)").split("\n");
   return await commitTree(inHost, `${commit}^{tree}`, start, [title, rest.map(subject => `* ${subject}`).join("\n")].filter(Boolean).join("\n\n"));
 }
+
+/** What makes GitHub Actions and other CI skip a commit, such as "[skip ci]". It needs the brackets to work. */
+const SKIP_CI = /\[([^\][\n]*\bskip\b[^\][\n]*|no ci)\]/gi;
 
 async function commitTree(inHost: GitRunOptions, tree: string, parent: string, message: string): Promise<string> {
   return (await gitMust(["commit-tree", tree, "-p", parent, "-m", message], inHost)).stdout.trim();
@@ -583,6 +590,7 @@ export async function getDiff(
 /** Formats a diff cannot usefully show. Anything else Git calls binary is shown as text. */
 const MEDIA_FILE = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|woff2?|ttf|otf|eot|mp[34]|m4a|mov|webm|ogg|wav|pdf)$/i;
 
+/** Every commit from `base` to `commit` as it would be published: author, committer, dates and the whole message, indented. */
 export async function getCommitLog(
   bareDir: string,
   base: string,
@@ -590,7 +598,7 @@ export async function getCommitLog(
   opts: DeadlineOptions = {},
 ): Promise<string> {
   const r = await gitMust(
-    ["log", `${baseRevision(base)}..${commit}`, "--pretty=format:%h %s"],
+    ["log", "--format=fuller", "--no-decorate", "--no-mailmap", `${baseRevision(base)}..${commit}`],
     { ...opts, cwd: bareDir },
   );
   return r.stdout;

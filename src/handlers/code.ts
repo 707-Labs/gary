@@ -1167,6 +1167,7 @@ async function runReviewLoop(
     const untested = await findUntestedExports({ diff, grep: grepFn });
     const unwired = await findUnwiredIdentifiers({ diff, grep: grepFn });
     const precheck = [...untested, ...unwired];
+    const underReview = `${await getCommitLog(ctx.bareDir, ctx.baseRef, commit, ctx.budget)}\n${diff}`;
     const ticket = {
       identifier: args.issue.identifier,
       title: args.issue.title,
@@ -1182,7 +1183,7 @@ async function runReviewLoop(
       issueLinearId: args.issue.id,
       fingerprint: ctx.fingerprint,
       round,
-      diff,
+      diff: underReview,
       runLog: lastRunLog,
       ...(ctx.getHostCheck ? { hostCheck: ctx.getHostCheck() } : {}),
       precheckFindings: precheck,
@@ -1212,7 +1213,7 @@ async function runReviewLoop(
         issueLinearId: args.issue.id,
         fingerprint: ctx.fingerprint,
         round,
-        diff,
+        diff: underReview,
         runLog: lastRunLog,
         ...(ctx.getHostCheck ? { hostCheck: ctx.getHostCheck() } : {}),
         precheckFindings: precheck,

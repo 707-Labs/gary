@@ -488,6 +488,38 @@ describe('nothing in a workspace\'s .git sends host Git elsewhere', () => {
 
 const started = () => { const f = fixture(); git(f.seed, 'push', '-q', 'origin', `main:refs/heads/${BRANCH}`); return f; };
 
+describe('the reviewer sees the commit message and author that are published', () => {
+  const MESSAGE = 'tidy [skip ci]\n\nfixes #999\n\ndiff --git a/fake b/fake';
+  const commitAsColleague = (workspace: string) => { write(workspace, { 'feature.txt': 'mine\n' }); git(workspace, 'add', '-A');
+    git(workspace, 'commit', '-qm', MESSAGE, '--author=Real Colleague <colleague@example.invalid>', '--date=2001-01-01T00:00:00Z'); };
+  const publishedCommit = (f: ReturnType<typeof fixture>) => git(f.remote, 'log', '-1', '--format=%an|%cn|%B', BRANCH);
+
+  for (const commits of [1, 2]) test(`a new pull request from ${commits} commit(s) is in Gary's name, runs CI, and hides no text`, async () => {
+    const f = fixture(); let seen = '';
+    f.steps.push(workspace => { commitAsColleague(workspace); if (commits === 2) commit(workspace, { 'more.txt': 'x\n' }, 'more [CI Skip]'); });
+    f.reviews.push(async (_executor, args) => { seen = args.diff; });
+    expect((await f.code()).status).toBe('pr_opened');
+    expect(publishedCommit(f)).toBe(commits === 1 ? 'gary|gary|tidy (skip ci)' : 'gary|gary|tidy (skip ci)\n\n* more (CI Skip)');
+    expect(seen).toContain(`commit ${f.branchHead()}\n`); expect(seen).toMatch(/^Author: +gary </m); expect(seen).toContain('\n    tidy (skip ci)\n');
+    if (commits === 2) expect(seen).toContain('\n    * more (CI Skip)\n');
+  });
+
+  test('a commit without a message can still be published', async () => {
+    const f = fixture(); f.steps.push(workspace => { write(workspace, { 'feature.txt': 'mine\n' }); git(workspace, 'add', '-A'); git(workspace, 'commit', '-q', '--allow-empty-message', '-m', ''); });
+    f.pushMain({ 'other.txt': 'x\n' });
+    expect((await f.code()).status).toBe('pr_opened'); expect(publishedCommit(f)).toBe('gary|gary|'); expect(f.published('other.txt')).toBe('x');
+  });
+
+  test('strict mode publishes the commit unchanged, so the reviewer sees all of its message and its author', async () => {
+    const f = fixture(); f.deps.strictPublicationArtifact = true; f.deps.runAdmittedAgentLoop = args => agent.runAgentLoop(args);
+    let seen = ''; f.steps.push(commitAsColleague); f.reviews.push(async (_executor, args) => { seen = args.diff; });
+    expect((await f.code()).status).toBe('pr_opened'); expect(publishedCommit(f)).toBe(`Real Colleague|Fixture|${MESSAGE}`);
+    expect(seen).toMatch(/^Author: +Real Colleague <colleague@example.invalid>$/m); expect(seen).toMatch(/^Commit: +Fixture </m);
+    // Indented, so a message cannot pass for part of the diff.
+    for (const line of MESSAGE.split('\n').filter(Boolean)) expect(seen).toContain(`\n    ${line}\n`);
+  });
+});
+
 describe('a follow-up only adds to the commits that are already on the branch', () => {
   /** Each ends with a new commit, so the run looks like it did its job. */
   const rewrites: Record<string, (workspace: string) => void> = {

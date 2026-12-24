@@ -96,9 +96,10 @@ workspace (two humans). read this before running your own:
   to the branch meanwhile, gary leaves it alone. what this does not cover, so github ci and a
   human review still matter:
   - the check that runs in the container can be fooled by the code it checks.
-  - the reviewer model sees the first 30,000 characters of a diff. images and
-    other media, and files the base branch marks `-diff`, are only named in it.
-  - ci fixes and replies to review comments are pushed without a model review.
+  - images and other media, and files the base branch marks `-diff`, are only
+    named in the diff the reviewer model gets.
+  - ci fixes and replies to review comments are pushed without a model review,
+    with the agent's own commit messages and author.
   - `GARY_EXECUTOR=local`, the default for `bun run start`, has no sandbox.
 - **Host-owned authority.** credentials, canonical action ownership, request
   reservations, review and publication remain on the host. Project memory and
