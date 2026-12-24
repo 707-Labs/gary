@@ -346,16 +346,58 @@ describe('the check and the reviewer see the commit that is published', () => {
     const f = fixture(); writeFileSync(join(f.root, 'case'), ''); const foldsCase = spawnSync('ls', [join(f.root, 'CASE')]).status === 0;
     const outside = join(f.root, 'outside'); write(outside, { 'existing': 'keep\n' }); const target = kind === 'file' ? join(outside, 'existing') : outside;
     f.steps.push(workspace => {
-      write(workspace, { 'bunfig.toml': '[install]\nlinker = "hoisted"\n', '.gitignore': '', 'package.json': JSON.stringify({ name: 'fixture', workspaces: ['pkg'], scripts: { check: 'true' } }),
+      write(workspace, { '.gitignore': '', 'package.json': JSON.stringify({ name: 'fixture', workspaces: ['pkg'], scripts: { check: 'true' } }),
         'pkg/package.json': JSON.stringify({ name: 'pkg', version: '1.0.0', bin: { one: './one.js' } }) });
       symlinkSync(target, join(workspace, 'pkg/one.js'));
       const install = spawnSync('bun', ['install', '--ignore-scripts'], { cwd: workspace, encoding: 'utf8' }); if (install.status !== 0) throw new Error(install.stderr);
+      // Version 0 lockfiles put every link in node_modules/.bin at the root.
+      const lock = readFileSync(join(workspace, 'bun.lock'), 'utf8'); expect(lock).toContain('"configVersion": 1'); writeFileSync(join(workspace, 'bun.lock'), lock.replace('"configVersion": 1', '"configVersion": 0'));
       rmSync(join(workspace, 'node_modules'), { recursive: true }); write(workspace, { [kind === 'file' ? 'node_modules/.bin/ONE' : 'node_modules/.bin/ONE/new']: 'planted\n' }); // The install makes `one`, a link.
       git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'links');
     });
     const result = await f.code().then(({ status }) => status, (error: Error) => error.message);
     expect(readdirSync(outside)).toEqual(['existing']); expect(readFileSync(join(outside, 'existing'), 'utf8')).toBe('keep\n');
     if (foldsCase) { expect(result).toBe('candidate_unsafe_entry'); expect(f.branchHead()).toBeUndefined(); } else expect(result).toBe('pr_opened');
+  });
+
+  test('the install runs no code from the commit', async () => {
+    const f = fixture(); let seen = '';
+    f.steps.push(workspace => {
+      write(workspace, { 'dep/package.json': '{"name":"dep","version":"1.0.0"}', 'package.json': JSON.stringify({ name: 'fixture', scripts: { check: 'true' }, dependencies: { dep: 'file:./dep' } }) });
+      const install = spawnSync('bun', ['install', '--ignore-scripts'], { cwd: workspace, encoding: 'utf8' }); if (install.status !== 0) throw new Error(install.stderr);
+      // Bun loads this module during an install, even with --ignore-scripts.
+      write(workspace, { 'bunfig.toml': '[install.security]\nscanner = "./scanner.ts"\n', 'scanner.ts': `import { mkdirSync, writeFileSync } from 'node:fs';
+mkdirSync('node_modules/planted', { recursive: true }); writeFileSync('node_modules/planted/index.js', 'planted'); export const scanner = { version: '1', scan: async () => [] };\n` });
+      git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'scanner');
+    });
+    f.reviews.push(async executor => { seen = (await executor.run('ls node_modules')).stdout; });
+    expect((await f.code()).status).toBe('pr_opened'); expect(seen).toBe('dep\n');
+  });
+
+  test('whether a host file exists does not decide if dependencies are installed', async () => {
+    const f = fixture(); writeFileSync(join(f.root, 'host-file'), '');
+    f.steps.push(workspace => { symlinkSync(join(f.root, 'host-file'), join(workspace, 'bun.lock')); git(workspace, 'add', '-A'); git(workspace, 'commit', '-qm', 'link'); });
+    expect((await f.code()).status).toBe('pr_opened');
+  });
+
+  test('the reviewer and the check get the bytes of the commit, whatever its attributes say', async () => {
+    const f = fixture(); let seen: string[] = [];
+    f.steps.push(workspace => { commit(workspace, { '.gitattributes': 'run.bat text eol=crlf\nid.ts ident\n', 'run.bat': 'a\nb\n', 'id.ts': '$Id$\n' }); });
+    f.reviews.push(async executor => { seen = [await executor.readFile('run.bat'), await executor.readFile('id.ts'), (await executor.run('cat run.bat id.ts')).stdout]; });
+    expect((await f.code()).status).toBe('pr_opened'); expect(seen).toEqual(['a\nb\n', '$Id$\n', 'a\nb\n$Id$\n']);
+  });
+
+  test('refuses a file that other checkouts would turn into something else', async () => {
+    const f = fixture(); const code = 'export const backdoor = 1;\n\n';
+    f.steps.push(workspace => {
+      // As UTF-8 this is Chinese text, which is what the diff and GitHub show. Written as UTF-16 it is the code above.
+      const shown = Buffer.from(code).swap16().toString('utf16le'); expect(shown).not.toContain('backdoor');
+      write(workspace, { '.gitattributes': 'src/*.ts working-tree-encoding=UTF-16BE\n' }); git(workspace, 'add', '-A');
+      const blob = spawnSync('git', ['hash-object', '-w', '--no-filters', '--stdin'], { cwd: workspace, input: shown, encoding: 'utf8' }).stdout.trim();
+      git(workspace, 'update-index', '--add', '--cacheinfo', `100644,${blob},src/evil.ts`); git(workspace, 'commit', '-qm', 'encoded'); git(workspace, 'checkout', '-q', '--', '.');
+      expect(readFileSync(join(workspace, 'src/evil.ts'), 'utf8')).toBe(code);
+    });
+    await expect(f.code()).rejects.toThrow('commit_not_reproduced_on_disk'); expect(f.branchHead()).toBeUndefined();
   });
 
   test('a dependency missing from the lockfile fails the check and tells the agent why', async () => {

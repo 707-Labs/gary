@@ -281,22 +281,32 @@ export async function createWorktree(args: CreateWorktreeArgs): Promise<void> {
   handOver(args.worktreePath);
 }
 
+/** Git's name for a directory with nothing in it, here "no .gitattributes at all". Every repository has it. */
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /**
  * Check out `commit`, which the host captured or built, in a new standalone
- * clone. Throws unless the files are exactly the commit's: two names that
- * differ only in case, for example, cannot both exist on every disk.
+ * clone. The files hold the commit's bytes, as the reviewed diff does: its
+ * attributes convert nothing. Throws if this disk cannot hold it exactly, for
+ * example two names that differ only in case. Also throws if the commit gives a
+ * file an encoding, because everyone else's checkout would then turn the text
+ * reviewed here into something else.
  */
 export async function checkOutCommit(args: WorkspaceArgs & { commit: string }): Promise<void> {
   const ref = `refs/gary/candidate/${args.branch}`;
   await withBareLock(args.bareDir, () => gitMust(["update-ref", ref, args.commit], { ...args, cwd: args.bareDir }), args);
-  await cloneInto(args, [`+${ref}:refs/heads/${args.branch}`], args.commit);
-  const status = await gitMust(["status", "--porcelain", "--untracked-files=all"], { ...args, cwd: args.worktreePath });
+  const asCommitted = `--attr-source=${EMPTY_TREE}`;
+  await cloneInto(args, [`+${ref}:refs/heads/${args.branch}`], args.commit, [asCommitted]);
+  const inWorkspace = { ...args, cwd: args.worktreePath };
+  const status = await gitMust([asCommitted, "status", "--porcelain", "--untracked-files=all"], inWorkspace);
   if (status.stdout !== "") throw new Error(`commit_not_reproduced_on_disk: ${status.stdout.trim().slice(0, 500)}`);
+  const encoded = await gitMust(["ls-files", "--", ":(exclude,attr:!working-tree-encoding)"], inWorkspace);
+  if (encoded.stdout !== "") throw new Error(`commit_not_reproduced_on_disk: working-tree-encoding on ${encoded.stdout.trim().slice(0, 500)}`);
   handOver(args.worktreePath);
 }
 
 /** Replace whatever is at `worktreePath` with a new clone of the host's, on `branch` at `start`. */
-async function cloneInto(args: WorkspaceArgs, refspecs: readonly string[], start: string): Promise<void> {
+async function cloneInto(args: WorkspaceArgs, refspecs: readonly string[], start: string, checkoutOptions: readonly string[] = []): Promise<void> {
   const inHost = { ...args, cwd: args.bareDir };
   const originUrl = (await gitMust(["config", "--get", "remote.origin.url"], inHost)).stdout.trim();
   // The agent and the reviewer compare against main even when the work is based elsewhere.
@@ -313,7 +323,7 @@ async function cloneInto(args: WorkspaceArgs, refspecs: readonly string[], start
     await gitMust(["config", key, value], inWorkspace);
   }
   await gitMust(["fetch", ...LOCAL_FETCH, args.bareDir, ...refspecs, ...[...branches].map(name => `+refs/heads/${name}:refs/heads/${name}`)], inWorkspace);
-  await gitMust(["checkout", "--quiet", "-B", args.branch, start], inWorkspace);
+  await gitMust([...checkoutOptions, "checkout", "--quiet", "-B", args.branch, start], inWorkspace);
 }
 
 /** Every path in `commit`, whatever its ignore files say. */

@@ -11,7 +11,7 @@
  * equal to the other two before every command, so what one command changes
  * cannot mislead the next.
  */
-import { existsSync, lstatSync, type Dirent } from "node:fs";
+import { lstatSync, type Dirent } from "node:fs";
 import { chmod, constants, copyFile, mkdir, readdir, readlink, symlink } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { ExecutorCleanupGuard } from "./executors/cleanup-guard.ts";
@@ -20,8 +20,13 @@ import { bindExecutorDeadline, type Executor } from "./executors/index.ts";
 import { checkOutCommit, listCommit, removeTree } from "./git.ts";
 import type { DeadlineOptions } from "./deadline.ts";
 
-/** The documented offline install (docker/executor/README.md). TMPDIR may be inside node_modules, which a new checkout does not have. */
-export const INSTALL_COMMAND = 'mkdir -p "${TMPDIR:-/tmp}" && bun install --offline --ignore-scripts --frozen-lockfile';
+/**
+ * The documented offline install (docker/executor/README.md), without the
+ * commit's own bunfig.toml: that can name a "security scanner", which Bun runs
+ * during the install even with --ignore-scripts. TMPDIR may be inside
+ * node_modules, which a new checkout does not have.
+ */
+export const INSTALL_COMMAND = 'mkdir -p "${TMPDIR:-/tmp}" && bun install --config=/dev/null --offline --ignore-scripts --frozen-lockfile';
 
 export interface CandidateOptions extends DeadlineOptions {
   bareDir: string;
@@ -60,7 +65,8 @@ export async function openCandidate(options: CandidateOptions, commit: string): 
   const runner = bindExecutorDeadline(createWorkspaceExecutor(run, { cleanupGuard, ...(profile ? { profile } : {}) }), options);
   return {
     commit,
-    installCommand: ["bun.lock", "bun.lockb"].some(name => existsSync(join(source, name))) ? INSTALL_COMMAND : null,
+    // A link would make this depend on what exists on the host.
+    installCommand: ["bun.lock", "bun.lockb"].some(name => paths.includes(name) && lstatSync(join(source, name)).isFile()) ? INSTALL_COMMAND : null,
     keepDependencies: async () => {
       cleanupGuard.assertSafe();
       await removeTree(deps);
