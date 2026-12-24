@@ -4,12 +4,11 @@ import type { GLMClient } from "../adapters/glm.ts";
 import type { AssignedIssue, IssueComment, LinearAdapter } from "../adapters/linear.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { composeSystemPrompt } from "../agent/prompts.ts";
-import { createWorkspaceExecutor } from "../executors/factory.ts";
+import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
   createWorktree,
   ensureBareClone,
 } from "../git.ts";
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { log } from "../logger.ts";
 import {
@@ -65,23 +64,21 @@ export async function runAnswerHandler(
   const authorEmail = `${viewer.login}@users.noreply.github.com`;
   const branch = `${args.issue.identifier}-answer-readonly`;
 
-  if (!existsSync(worktreePath)) {
-    const freshUrl = await deps.github.cloneUrl(owner, name);
-    const bareDir = await ensureBareClone({
-      owner,
-      repo: name,
-      reposDir: deps.reposDir,
-      freshTokenUrl: freshUrl,
-    });
-    await createWorktree({
-      bareDir,
-      worktreePath,
-      branch,
-      baseBranch: "main",
-      authorName: viewer.login,
-      authorEmail,
-    });
-  }
+  const bareDir = await ensureBareClone({
+    owner,
+    repo: name,
+    reposDir: deps.reposDir,
+    freshTokenUrl: await deps.github.cloneUrl(owner, name),
+  });
+  await releaseWorkspace(worktreePath);
+  await createWorktree({
+    bareDir,
+    worktreePath,
+    branch,
+    baseBranch: "main",
+    authorName: viewer.login,
+    authorEmail,
+  });
 
   const executor = createWorkspaceExecutor(worktreePath, { readOnly: true });
   const system = composeSystemPrompt({ taskInstructions: ANSWER_TASK_INSTRUCTIONS });

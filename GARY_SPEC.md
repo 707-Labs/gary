@@ -215,7 +215,7 @@ If Gary has attempted `MAX_ATTEMPTS_PER_TICKET` actions (default: 5) on the same
 
 1. **Create worktree**
    - Clone Ertai fresh (or fast-forward an existing bare clone) into `~/.gary/workspaces/<ticket-id>/`
-   - Use `git worktree add` from a bare clone at `~/.gary/repos/ertai.git` to avoid re-downloading history each time
+   - Copy history from the host-only bare clone in `~/.gary/repos/host-only/` to avoid re-downloading it each time
    - Create branch `gary/<ticket-id>-<slug>` off `main`
 2. **Run agent loop** (see §10)
 3. **Post-loop:**
@@ -312,10 +312,11 @@ Abstract both behind `GitHubClient` interface with methods: `cloneRepo`, `openPR
 
 ### Repo management
 
-- Bare clone cached at `~/.gary/repos/<repo-name>.git`
-- On each ticket, `git worktree add ~/.gary/workspaces/<ticket-id> -b gary/<ticket-id>-<slug>`
+- Bare clone cached at `~/.gary/repos/host-only/<repo-name>.git`, never mounted in a container
+- On each run, a standalone clone of it at `~/.gary/workspaces/<ticket-id>` (see `src/host-git.ts` for why it is separate)
+- The check and the reviewer use a clean checkout of the commit to be pushed, next to it (`src/candidate.ts`)
 - After PR is open, worktree stays in place until ticket terminates
-- On ticket terminate: `git worktree remove`, leave the bare clone alone
+- On ticket terminate: delete the workspace, leave the bare clone alone
 - Garbage collection: any worktree older than 7 days with no associated open ticket gets cleaned up at startup
 
 ### PR opening
@@ -703,7 +704,7 @@ If all 9 steps happen without manual intervention beyond what's listed, Weekend 
 - User report triage
 - ~~Multi-repo support~~ (done 2026-04-25)
 - Webhook receivers for Linear or GitHub (polling is fine)
-- ~~Rebase-on-main automation~~ — flipped 2026-04-25; Gary now rebases his branch onto fresh `main` between post-finish check and push (`rebaseOntoFreshBase` in `src/git.ts`). Conflict aborts cleanly; broken post-rebase check reverts via `git reset --hard`.
+- ~~Rebase-on-main automation~~ — flipped 2026-04-25; Gary now rebases his commit onto fresh `main` before the post-finish check and review (`rebaseOntoFreshBase` in `src/git.ts`). On a conflict, or if the check fails only on the new `main`, he uses the un-rebased commit.
 - ~~Stale PR nudging~~ — flipped 2026-04-25; priority-7 `nudge_reviewer` action fires once per stable PR state when CI is green, no review comments are pending, and the PR has been open longer than `STALE_PR_HOURS` (default 72). Comment goes on the Linear ticket addressed to the reporter (voice.md example 14). Action-cache idempotence handles "nudge once".
 - PR merge automation (Gary never merges his own — architectural, not Weekend-1-deferral)
 - Metrics / observability beyond event log in SQLite

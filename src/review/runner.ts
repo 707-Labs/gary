@@ -15,6 +15,7 @@ import type { PrecheckFinding } from "./precheck.ts";
 import {
   composeReviewerSystemPrompt,
   renderReviewTask,
+  splitDiff,
   type ReviewTaskTicket,
   type PreviousFinding,
   type TrustedHostCheckReceipt,
@@ -63,7 +64,7 @@ export async function runReviewer(args: RunReviewerArgs): Promise<ReviewerResult
 
 async function runWithinDeadline(args: RunReviewerArgs, budget: Deadline): Promise<ReviewerResult> {
   const start = Date.now();
-  const tools = makeReviewerToolset(bindExecutorDeadline(args.executor, budget), budget);
+  const tools = makeReviewerToolset(bindExecutorDeadline(args.executor, budget), { ...budget, diffParts: splitDiff(args.diff) });
   const system = composeReviewerSystemPrompt(args.hostCheck);
   const task = renderReviewTask({
     ticket: args.ticket,
@@ -159,6 +160,7 @@ async function runWithinDeadline(args: RunReviewerArgs, budget: Deadline): Promi
       (b): b is Anthropic.ToolUseBlock => b.type === "tool_use",
     );
     const toolResults: Anthropic.ToolResultBlockParam[] = [];
+    tools.startTurn();
     for (const call of toolCalls) {
       if (cancelled()) break;
       const handler = tools.handlers[call.name];

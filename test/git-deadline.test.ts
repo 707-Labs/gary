@@ -4,16 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeadlineExceededError } from "../src/deadline.ts";
 import {
+  captureCommit,
+  checkOutCommit,
   createWorktree,
   ensureBareClone,
   getCommitLog,
   getDiff,
-  getHeadSha,
+  getRemoteBranch,
   gitMust,
   gitRun,
   hasCommitsAhead,
   pushBranch,
   rebaseOntoFreshBase,
+  squashReviewed,
   withBareLock,
 } from "../src/git.ts";
 
@@ -132,16 +135,22 @@ describe("git deadlines", () => {
       authorName: "test",
       authorEmail: "test@example.invalid",
       freshTokenUrl: join(root, "origin"),
+      commit: "a".repeat(40),
+      sourceCommit: "a".repeat(40),
+      expectedRemote: null,
     };
     const actions = [
       () => ensureBareClone(args),
       () => createWorktree(args),
+      () => checkOutCommit(args),
+      () => getRemoteBranch(args),
       () => rebaseOntoFreshBase(args),
       () => pushBranch(args),
-      () => hasCommitsAhead(worktreePath, "main", opts),
-      () => getDiff(worktreePath, "main", opts),
-      () => getCommitLog(worktreePath, "main", opts),
-      () => getHeadSha(worktreePath, opts),
+      () => captureCommit(args),
+      () => squashReviewed({ ...args, base: "main" }),
+      () => hasCommitsAhead(args.bareDir, "main", args.commit, opts),
+      () => getDiff(args.bareDir, "main", args.commit, opts),
+      () => getCommitLog(args.bareDir, "main", args.commit, opts),
     ];
     for (const action of actions) {
       await expect(action()).rejects.toBeInstanceOf(DeadlineExceededError);

@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gitMust, gitRun, rebaseOntoFreshBase } from "../src/git.ts";
+import { captureCommit, createWorktree, ensureBareClone, rebaseOntoFreshBase } from "../src/git.ts";
+
+/** Plain Git for the remote and for the agent. Gary's own wrapper refuses to run in a workspace. */
+async function gitMust(args: string[], opts: { cwd?: string } = {}) {
+  const child = Bun.spawn(["git", ...args], { ...opts, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${stderr}`);
+  return { stdout };
+}
 
 async function init(dir: string, bare = false) {
   // -b main: don't depend on the machine's init.defaultBranch
@@ -22,29 +30,22 @@ async function commit(dir: string, file: string, contents: string, msg: string) 
 describe("rebaseOntoFreshBase", () => {
   let root: string;
   let origin: string; // simulated remote (non-bare so we can commit to it)
-  let local: string; // gary's bare clone
-  let worktree: string; // gary's worktree off a feature branch
+  let local: string; // gary's host-only clone
+  let worktree: string; // ticket workspace on a feature branch
   let baseSha: string;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), "gary-rebase-"));
     origin = join(root, "origin");
-    local = join(root, "local.git");
     worktree = join(root, "wt");
 
     await init(origin);
     await commit(origin, "a.txt", "v1\n", "init");
     baseSha = (await gitMust(["rev-parse", "HEAD"], { cwd: origin })).stdout.trim();
 
-    // Bare clone of origin, then worktree off main with one feature commit.
-    await gitMust(["clone", "--bare", origin, local]);
-    await gitMust(
-      ["worktree", "add", "-B", "feat", worktree, "main"],
-      { cwd: local },
-    );
-    await gitMust(["config", "user.email", "g@g"], { cwd: worktree });
-    await gitMust(["config", "user.name", "g"], { cwd: worktree });
-    await gitMust(["config", "commit.gpgsign", "false"], { cwd: worktree });
+    // Host clone of origin, then a workspace off main with one feature commit.
+    local = await ensureBareClone({ owner: "o", repo: "local", reposDir: join(root, "repos"), freshTokenUrl: origin });
+    await createWorktree({ bareDir: local, worktreePath: worktree, branch: "feat", baseBranch: "main", authorName: "g", authorEmail: "g@g" });
     await commit(worktree, "feat.txt", "feature\n", "feat: add feat.txt");
   });
 
@@ -55,7 +56,8 @@ describe("rebaseOntoFreshBase", () => {
   it("returns no_op when main hasn't moved", async () => {
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });
@@ -71,7 +73,8 @@ describe("rebaseOntoFreshBase", () => {
     const preFeat = (await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim();
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });
@@ -80,14 +83,15 @@ describe("rebaseOntoFreshBase", () => {
     expect(r.preRebaseSha).toBe(preFeat);
     expect(r.postRebaseSha).not.toBe(preFeat);
 
-    // Both files exist on the rebased branch.
-    const files = (await gitMust(["ls-tree", "-r", "--name-only", "HEAD"], { cwd: worktree })).stdout.trim().split("\n");
+    // Both files exist in the rebased commit, and the agent's workspace is as it was.
+    expect((await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim()).toBe(preFeat);
+    const files = (await gitMust(["ls-tree", "-r", "--name-only", r.postRebaseSha], { cwd: local })).stdout.trim().split("\n");
     expect(files).toContain("a.txt");
     expect(files).toContain("b.txt");
     expect(files).toContain("feat.txt");
   });
 
-  it("returns conflict and aborts cleanly when rebase conflicts", async () => {
+  it("returns conflict and changes nothing when the rebase conflicts", async () => {
     // Feature branch already touches feat.txt. Make main also touch feat.txt
     // with incompatible content.
     writeFileSync(join(origin, "feat.txt"), "main-version\n");
@@ -101,7 +105,8 @@ describe("rebaseOntoFreshBase", () => {
 
     const r = await rebaseOntoFreshBase({
       bareDir: local,
-      worktreePath: worktree,
+      branch: "feat",
+      commit: await captureCommit({ bareDir: local, worktreePath: worktree, branch: "feat" }),
       freshTokenUrl: origin,
       baseBranch: "main",
     });
@@ -109,17 +114,10 @@ describe("rebaseOntoFreshBase", () => {
     if (r.kind !== "conflict") return;
     expect(r.preRebaseSha).toBe(preFeat);
 
-    // Worktree HEAD is still where it was; rebase was aborted, no half-state.
+    // The workspace is as it was, with no half-state.
     const head = (await gitMust(["rev-parse", "HEAD"], { cwd: worktree })).stdout.trim();
     expect(head).toBe(preFeat);
 
-    // No in-progress rebase artifacts.
-    const status = await gitRun(["status", "--porcelain=v1"], { cwd: worktree });
-    expect(status.exitCode).toBe(0);
-    const inProgress = await gitRun(["rev-parse", "--git-path", "rebase-merge"], { cwd: worktree });
-    // The path is reported either way; what matters is that it doesn't exist.
-    const path = inProgress.stdout.trim();
-    const fs = await import("node:fs");
-    expect(fs.existsSync(path)).toBe(false);
+    expect((await gitMust(["status", "--porcelain=v1"], { cwd: worktree })).stdout).toBe("");
   });
 });

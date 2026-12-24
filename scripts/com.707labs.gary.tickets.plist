@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Ticket mode: Gary polls Linear, works on tickets assigned to him and opens PRs.
+  No Slack and no conversations; those need the canary in com.707labs.gary.plist.
+  scripts/deploy.sh with the tickets flag installs this file as
+  ~/Library/LaunchAgents/com.707labs.gary.plist, replacing the canary.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.707labs.gary</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/tanner/.bun/bin/bun</string>
+    <string>run</string>
+    <string>src/index.ts</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/tanner/Developer/gary</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!-- Don't churn if Gary keeps crashing; back off 30s between restarts. -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/tanner/Library/Logs/gary/stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/tanner/Library/Logs/gary/stderr.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/tanner/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/tanner</string>
+
+    <key>GARY_RUNTIME_MODE</key>
+    <string>legacy</string>
+
+    <!-- Model-written commands run in Docker without network. The default, "local",
+         runs them directly on this Mac; startup does not enforce the choice in this mode. -->
+    <key>GARY_EXECUTOR</key>
+    <string>docker</string>
+    <key>GARY_EXECUTOR_IMAGE</key>
+    <string>sha256:e77edfc6e20402c7ed9f447dca81dc61e277c2a39199963f455a37a03dfcedf4</string>
+    <key>GARY_EXECUTOR_NETWORK</key>
+    <string>none</string>
+    <key>GARY_EXECUTOR_MEMORY</key>
+    <string>12g</string>
+    <key>GARY_BUN_CACHE_VOLUME</key>
+    <string>gary-bun-cache-20261007-node24</string>
+    <key>DOCKER_HOST</key>
+    <string>unix:///Users/tanner/.colima/default/docker.sock</string>
+    <key>DOCKER_CONTEXT</key>
+    <string></string>
+
+    <!-- Assigned tickets only: ignore mentions, whatever .env says. -->
+    <key>GARY_ALLOWLISTED_MENTION_USER_IDS</key>
+    <string></string>
+
+    <!-- Linear team key to repository. -->
+    <key>GARY_REPO_MAP</key>
+    <string>ERT:707-Labs/mulligan-labs,GREEN:707-Labs/green-ledger,BIRD:707-Labs/birdup</string>
+  </dict>
+</dict>
+</plist>

@@ -2,7 +2,7 @@ import {
   closeSync, constants, existsSync, fstatSync, lstatSync, openSync,
   opendirSync, readFileSync, readSync, realpathSync, type Stats,
 } from "node:fs";
-import { resolve } from "node:path";
+import { resolve, sep } from "node:path";
 
 /**
  * Surfaces Claude-Code-style project context to Gary's agent loop.
@@ -197,9 +197,12 @@ export function formatProjectContext(
 }
 
 function readIfExists(workspaceRoot: string, name: string): string | null {
-  const p = resolve(workspaceRoot, name);
-  if (!existsSync(p)) return null;
   try {
+    // The host reads this file, and on follow-up runs the model wrote the
+    // worktree: a link may point within it (CLAUDE.md -> AGENTS.md), never out.
+    const root = realpathSync(workspaceRoot);
+    const p = realpathSync(resolve(root, name));
+    if (!p.startsWith(root + sep) || !lstatSync(p).isFile()) return null;
     const content = readFileSync(p, "utf8");
     return content.length > PROJECT_FILE_MAX_BYTES
       ? `${content.slice(0, PROJECT_FILE_MAX_BYTES)}\n\n[truncated to ${PROJECT_FILE_MAX_BYTES} bytes]`

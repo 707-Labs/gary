@@ -10,6 +10,7 @@ export type BugClass =
   | "wrong_code_path"
   | "unverified_claim"
   | "half_wired"
+  | "unsafe_commit"
   | "untested_logic";
 
 export interface ReviewFinding {
@@ -34,6 +35,10 @@ export interface ReviewerTools {
   review: SubmittedReview | null;
   runLog: RunLogEntry[];
   readCache: Set<string>;
+  /** Parts of the diff the model has not been sent in an earlier turn. An approval is refused while there are any. */
+  unreadDiffParts: Set<number>;
+  /** Call before running the tools of a model turn: what earlier turns asked for has reached the model by now. */
+  startTurn(): void;
 }
 
 export interface ReviewerToolHandler {
@@ -43,23 +48,30 @@ export interface ReviewerToolHandler {
 
 export interface MakeReviewerToolsetOptions extends DeadlineOptions {
   runLog?: RunLogEntry[];
+  /** The whole diff. The task message holds the first part. */
+  diffParts?: readonly string[];
 }
 
 export function makeReviewerToolset(
   executor: Executor,
   opts: MakeReviewerToolsetOptions = {},
 ): ReviewerTools {
+  const diffParts = opts.diffParts ?? [];
+  const sentDiffParts = new Set<number>();
   const out: ReviewerTools = {
     definitions: [],
     handlers: {},
     review: null,
     runLog: opts.runLog ?? [],
     readCache: new Set<string>(),
+    unreadDiffParts: new Set(diffParts.slice(1).map((_, i) => i + 2)),
+    startTurn: () => { for (const part of sentDiffParts) out.unreadDiffParts.delete(part); },
   };
   const register = (h: ReviewerToolHandler): void => {
     out.definitions.push(h.definition);
     out.handlers[h.definition.name] = h;
   };
+  if (diffParts.length > 1) register(readDiffTool(diffParts, sentDiffParts));
   register(readFileTool(executor, out));
   register(grepTool(executor));
   register(listFilesTool(executor));
@@ -67,6 +79,28 @@ export function makeReviewerToolset(
   register(fetchUrlTool(opts));
   register(submitReviewTool(out));
   return out;
+}
+
+const readDiffSchema = z.object({ part: z.number().int().positive() });
+function readDiffTool(parts: readonly string[], sent: Set<number>): ReviewerToolHandler {
+  return {
+    definition: {
+      name: "read_diff",
+      description: `Read one part of the diff under review, which has ${parts.length} parts. Part 1 is in your task.`,
+      input_schema: {
+        type: "object",
+        properties: { part: { type: "number" } },
+        required: ["part"],
+      },
+    },
+    async run(input) {
+      const { part } = readDiffSchema.parse(input);
+      const text = parts[part - 1];
+      if (text === undefined) return `error: there is no part ${part}; the diff has parts 1 to ${parts.length}`;
+      sent.add(part);
+      return `--- diff, part ${part} of ${parts.length} ---\n${text}`;
+    },
+  };
 }
 
 const readFileSchema = z.object({ path: z.string().min(1) });
@@ -154,7 +188,8 @@ function listFilesTool(executor: Executor): ReviewerToolHandler {
       try {
         const files = await executor.listFiles(path_glob);
         if (files.length === 0) return "(no files)";
-        return files.slice(0, 200).join("\n");
+        const more = files.length > 200 ? `\n... ${files.length - 200} more; use a narrower pattern` : "";
+        return files.slice(0, 200).join("\n") + more;
       } catch (err) {
         return formatError("list_files", err);
       }
@@ -265,6 +300,7 @@ const submitReviewSchema = z.object({
         "wrong_code_path",
         "unverified_claim",
         "half_wired",
+        "unsafe_commit",
         "untested_logic",
       ]),
     }),
@@ -278,7 +314,7 @@ function submitReviewTool(tools: ReviewerTools): ReviewerToolHandler {
     definition: {
       name: "submit_review",
       description:
-        "Submit your review verdict. Pass `approve` if you can't find a real bug. Pass `changes_needed` ONLY for blocking bugs (wrong code path, unverified claim, half-wired feature, untested changed logic). Style and refactor opinions go in advisory_notes, never in findings. After calling this, the loop exits.",
+        "Submit your review verdict. Pass `approve` if you can't find a real bug. Pass `changes_needed` ONLY for blocking bugs (wrong code path, unverified claim, half-wired feature, harmful commit message or author, untested changed logic). Style and refactor opinions go in advisory_notes, never in findings. After calling this, the loop exits.",
       input_schema: {
         type: "object",
         properties: {
@@ -304,6 +340,7 @@ function submitReviewTool(tools: ReviewerTools): ReviewerToolHandler {
                     "wrong_code_path",
                     "unverified_claim",
                     "half_wired",
+                    "unsafe_commit",
                     "untested_logic",
                   ],
                 },
@@ -324,6 +361,9 @@ function submitReviewTool(tools: ReviewerTools): ReviewerToolHandler {
       }
       if (parsed.verdict === "approve" && parsed.findings.length > 0) {
         return "error: cannot approve with findings — either drop them to advisory_notes or change verdict to changes_needed";
+      }
+      if (parsed.verdict === "approve" && tools.unreadDiffParts.size > 0) {
+        return `error: you have not read part ${[...tools.unreadDiffParts].join(", ")} of the diff. call read_diff for each, look at what comes back, then submit.`;
       }
       tools.review = {
         verdict: parsed.verdict,

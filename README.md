@@ -52,6 +52,25 @@ git push origin main     # after the deploy verified
 the agent does not log `gary booted`, or logs `shared conversation unavailable`
 (config fingerprint or budget problem).
 
+### ticket mode
+
+the default deploy is the Slack canary, which does not pick up ordinary tickets.
+to have gary work on linear tickets instead:
+
+```sh
+bun run deploy -- --tickets
+```
+
+this installs `scripts/com.707labs.gary.tickets.plist` in place of the canary
+(one or the other; `bun run deploy` switches back). before running it:
+
+- start docker (`colima start`). the deploy refuses if it is down, but nothing
+  starts it after a reboot.
+- check which tickets are assigned to gary. he starts on them right away, though
+  he can only spend on a ticket enrolled with `scripts/budget.ts`.
+- deploy from a commit you trust. this mode has no release pin, so a restart runs
+  whatever the checkout contains.
+
 manual launchctl ops:
 
 ```sh
@@ -69,6 +88,19 @@ workspace (two humans). read this before running your own:
   without network, host credentials or workspace mounts. Admitted workspace
   actions use a separate reviewed Docker executor. The legacy local executor
   is still a different runtime and must not be confused with this deployment.
+- **Ticket mode isolation.** model-written commands run in Docker without
+  network, in a clone made for that ticket. gary copies the resulting commit into
+  a separate clone the container cannot reach, and rebases and pushes it from
+  there (`src/host-git.ts`). the check and the reviewer get a clean checkout of
+  exactly the commit that is pushed (`src/candidate.ts`). if someone else pushes
+  to the branch meanwhile, gary leaves it alone. what this does not cover, so github ci and a
+  human review still matter:
+  - the check that runs in the container can be fooled by the code it checks.
+  - images and other media, and files the base branch marks `-diff`, are only
+    named in the diff the reviewer model gets.
+  - ci fixes and replies to review comments are pushed without a model review,
+    with the agent's own commit messages and author.
+  - `GARY_EXECUTOR=local`, the default for `bun run start`, has no sandbox.
 - **Host-owned authority.** credentials, canonical action ownership, request
   reservations, review and publication remain on the host. Project memory and
   repository text do not grant execution, access or spending authority.

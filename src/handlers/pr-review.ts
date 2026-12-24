@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { CloudflareClient } from "../adapters/cloudflare.ts";
 import type {
@@ -10,11 +9,15 @@ import type { GLMClient } from "../adapters/glm.ts";
 import type { AssignedIssue, LinearAdapter } from "../adapters/linear.ts";
 import { runAgentLoop } from "../agent/loop.ts";
 import { composeSystemPrompt } from "../agent/prompts.ts";
-import { createWorkspaceExecutor } from "../executors/factory.ts";
+import { ExecutorCleanupGuard } from "../executors/cleanup-guard.ts";
+import { createWorkspaceExecutor, releaseWorkspace } from "../executors/factory.ts";
 import {
+  BranchMovedError,
+  captureCommit,
   createWorktree,
   ensureBareClone,
-  pushBranch,
+  HistoryRewrittenError,
+  pushFollowUp,
 } from "../git.ts";
 import { log } from "../logger.ts";
 import {
@@ -23,6 +26,7 @@ import {
   loadSkillIndex,
 } from "../skills.ts";
 import type { DB } from "../state/db.ts";
+import { reportNotPushed } from "./not-pushed.ts";
 import { markPrCommentsResponded } from "../state/queries.ts";
 
 const PR_REVIEW_TASK_INSTRUCTIONS = `A reviewer has left comments on your open PR. Your job: read the comments, decide whether each is a question/discussion or a concrete change request, then respond.
@@ -46,6 +50,7 @@ PUSH a fix only when ALL of these hold:
 
 If you push:
 - Make the smallest change that addresses the comment.
+- Only add commits. Never amend, rebase or reset commits that are already on the branch: other people's work may be in them, and such a push is refused.
 - Run typecheck/tests locally before committing.
 - Commit with a message that references the comment ("address review: <short>").
 - Your finish() summary should be a brief PR comment that points to the new commit and notes what you did. Don't restate the diff — the commit message has it.
@@ -110,34 +115,29 @@ export async function runPrReviewHandler(
     return { status: "skipped", pendingCommentCount: 0, summary: null };
   }
 
-  // Recreate worktree if missing.
+  // Always start over from the PR branch on GitHub. An existing workspace is
+  // whatever the last agent run left behind.
   const worktreePath = resolve(deps.workspacesDir, args.issue.identifier);
   const authorEmail = `${garyLogin}@users.noreply.github.com`;
-  if (!existsSync(worktreePath)) {
-    log.info("worktree missing for pr-review; recreating", {
-      worktreePath,
-      branch: args.branch,
-    });
-    const freshUrl = await deps.github.cloneUrl(owner, name);
-    const bareDir = await ensureBareClone({
-      owner,
-      repo: name,
-      reposDir: deps.reposDir,
-      freshTokenUrl: freshUrl,
-    });
-    await createWorktree({
-      bareDir,
-      worktreePath,
-      branch: args.branch,
-      baseBranch: args.branch,
-      authorName: garyLogin,
-      authorEmail,
-    });
-  }
+  const bareDir = await ensureBareClone({
+    owner,
+    repo: name,
+    reposDir: deps.reposDir,
+    freshTokenUrl: await deps.github.cloneUrl(owner, name),
+  });
+  await releaseWorkspace(worktreePath);
+  await createWorktree({
+    bareDir,
+    worktreePath,
+    branch: args.branch,
+    baseBranch: args.branch,
+    authorName: garyLogin,
+    authorEmail,
+  });
+  const headBefore = await captureCommit({ bareDir, worktreePath, branch: args.branch });
 
-  const headBefore = await readHead(worktreePath);
-
-  const executor = createWorkspaceExecutor(worktreePath);
+  const cleanupGuard = new ExecutorCleanupGuard();
+  const executor = createWorkspaceExecutor(worktreePath, { cleanupGuard });
   const system = composeSystemPrompt({ taskInstructions: PR_REVIEW_TASK_INSTRUCTIONS });
   const projectSection = formatProjectContext(
     loadProjectContext(worktreePath),
@@ -176,6 +176,9 @@ export async function runPrReviewHandler(
     ...(deps.cloudflare ? { cloudflare: deps.cloudflare } : {}),
   });
 
+  // The loop reports a failed command to the model and carries on; the host must
+  // not touch a workspace whose container may still be running.
+  cleanupGuard.assertSafe();
   log.info("pr-review agent loop done", {
     issue: args.issue.identifier,
     pr: args.prNumber,
@@ -193,17 +196,27 @@ export async function runPrReviewHandler(
     );
   }
 
-  const headAfter = await readHead(worktreePath);
-  const pushed = headBefore !== null && headAfter !== null && headAfter !== headBefore;
+  const headAfter = await captureCommit({ bareDir, worktreePath, branch: args.branch });
+  const pushed = headAfter !== headBefore;
 
   if (pushed) {
     const freshUrl = await deps.github.cloneUrl(owner, name);
     deps.assertCanPublish?.();
-    await pushBranch({
-      worktreePath,
-      freshTokenUrl: freshUrl,
-      branch: args.branch,
-    });
+    try {
+      await pushFollowUp({
+        bareDir,
+        freshTokenUrl: freshUrl,
+        branch: args.branch,
+        startCommit: headBefore,
+        sourceCommit: headAfter,
+      });
+    } catch (err) {
+      // Fail the action before replying: the reply describes a commit that is
+      // not there. The comments stay pending, so the next tick starts again
+      // from the branch as it is now.
+      if (err instanceof BranchMovedError || err instanceof HistoryRewrittenError) await reportNotPushed(deps.linear, args, err);
+      throw err;
+    }
   }
 
   // Always post the agent's reply on the PR.
@@ -275,11 +288,4 @@ function indent(s: string, spaces: number): string {
 
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max)}\n... (truncated)`;
-}
-
-async function readHead(worktreePath: string): Promise<string | null> {
-  const { gitRun } = await import("../git.ts");
-  const r = await gitRun(["rev-parse", "HEAD"], { cwd: worktreePath });
-  if (r.exitCode !== 0) return null;
-  return r.stdout.trim();
 }
