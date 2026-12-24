@@ -1,8 +1,10 @@
 /** Leftover containers, against a stub `docker` that keeps its containers in a file. */
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { discardCandidate } from '../src/candidate.ts';
+import { ExecutorCleanupGuard } from '../src/executors/cleanup-guard.ts';
 import { removeWorkspaceContainers } from '../src/executors/docker.ts';
 import { releaseWorkspace } from '../src/executors/factory.ts';
 
@@ -31,6 +33,16 @@ test('stops when it cannot be sure: Docker is down, removal fails, or the contai
   writeFileSync(join(root, 'down'), ''); await expect(removeWorkspaceContainers(workspace, { dockerBinary })).rejects.toThrow('Cannot connect');
   rmSync(join(root, 'down')); running(['m', 'my-debugging', workspace]); await expect(removeWorkspaceContainers(workspace, { dockerBinary })).rejects.toThrow('workspace_mounted_by_another_container');
   expect(left()).toEqual(['m']);
+});
+test('deletes the checkouts used for check and review only once no container of an earlier run can write to them', async () => {
+  process.env.PATH = `${root}:${saved.PATH}`; process.env.GARY_EXECUTOR = 'docker'; workspace = join(root, 'ERT-1');
+  const checkouts = ['source', 'deps', 'run'].map(name => `${workspace}.${name}`); for (const path of checkouts) mkdirSync(path);
+  running(['a', 'gary-exec-1-x', `${workspace}.run`], ['b', 'gary-exec-1-y', `${workspace}.source`], ['c', 'gary-exec-2-z', join(root, 'ERT-10.run')]);
+  // A container that is still there could swap a directory for a link while the host deletes it.
+  writeFileSync(join(root, 'stuck'), ''); await expect(discardCandidate(workspace, new ExecutorCleanupGuard())).rejects.toThrow('workspace_container_cleanup_failed');
+  expect(checkouts.filter(path => !existsSync(path))).toEqual([]);
+  rmSync(join(root, 'stuck')); await discardCandidate(workspace, new ExecutorCleanupGuard());
+  expect(left()).toEqual(['c']); expect(checkouts.filter(path => existsSync(path))).toEqual([]);
 });
 test('only the Docker executor needs Docker', async () => {
   process.env.PATH = `${root}:${saved.PATH}`; writeFileSync(join(root, 'down'), '');

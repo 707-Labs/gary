@@ -93,10 +93,17 @@ export async function openCandidate(options: CandidateOptions, commit: string): 
   };
 }
 
-/** Delete the candidate's directories. If a container may still be using them, the next run does it. */
+/**
+ * Delete the candidate's directories. If a container may still be using them, the
+ * next run does it. They can be from an earlier run whose container is still
+ * there: while the host deletes, it could swap a directory for a link to
+ * somewhere else, so it goes first.
+ */
 export async function discardCandidate(worktreePath: string, cleanupGuard: ExecutorCleanupGuard): Promise<void> {
   cleanupGuard.assertSafe();
-  for (const path of Object.values(directories(worktreePath))) await removeTree(path);
+  const { source, deps, run } = directories(worktreePath);
+  for (const path of [source, run]) await releaseWorkspace(path);
+  for (const path of [source, deps, run]) await removeTree(path);
 }
 
 /** What each file in `.run` looked like right after the host wrote it or accepted it from the install. */
